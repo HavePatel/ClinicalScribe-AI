@@ -10,7 +10,7 @@ from contextlib import suppress
 from time import perf_counter
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 
 load_dotenv()
 
@@ -22,6 +22,7 @@ from pipeline.audio_handler import (
 )
 from pipeline.stitcher import ClinicalPipeline, ProcessingFailure
 from services.gemini_service import GeminiService
+from services.pdf_service import PDFService
 from services.supabase_client import SupabaseService
 from utils.logger import get_logger
 
@@ -33,6 +34,7 @@ SESSION_GRACE_SECONDS = int(os.getenv("SESSION_GRACE_SECONDS", "60"))
 
 supabase_service = SupabaseService()
 gemini_service = GeminiService()
+pdf_service = PDFService()
 sessions: dict[str, VisitSession] = {}
 
 
@@ -195,6 +197,41 @@ async def healthcheck() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/patients/{patient_id}")
+async def get_patient(patient_id: str) -> dict:
+    """Return patient metadata for the frontend header and static risk cards."""
+
+    patient = await supabase_service.fetch_patient(patient_id)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+    return patient
+
+
+@app.get("/visits/{visit_id}")
+async def get_visit(visit_id: str) -> dict:
+    """Return one visit with parsed transcript history and summary artifacts."""
+
+    visit = await supabase_service.fetch_visit_details(visit_id)
+    if not visit:
+        raise HTTPException(status_code=404, detail="Visit not found")
+    return visit
+
+
+@app.get("/visits/{visit_id}/soap.pdf")
+async def get_visit_soap_pdf(visit_id: str) -> Response:
+    """Return a downloadable SOAP PDF using current visit and patient metadata."""
+
+    visit = await supabase_service.fetch_visit_details(visit_id)
+    if not visit:
+        raise HTTPException(status_code=404, detail="Visit not found")
+
+    patient = visit.get("patient") or {}
+    pdf_bytes = pdf_service.render_visit_soap_pdf(patient=patient, visit=visit)
+    filename = f"visit-{visit_id}-soap.pdf"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    return Response(content=pdf_bytes, media_type="application/pdf", headers=headers)
+
+
 @app.websocket("/ws/stream/{visit_id}")
 async def stream_audio_websocket(websocket: WebSocket, visit_id: str) -> None:
     """Receive live audio, buffer it, and emit enriched transcript artifacts."""
@@ -333,6 +370,4 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
-
-
 

@@ -13,3 +13,4 @@ soundfile
 resemblyzer
 supabase
 google-generativeai
+fpdf2

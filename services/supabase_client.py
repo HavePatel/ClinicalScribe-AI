@@ -300,6 +300,56 @@ class SupabaseService:
         rows = response.data or []
         return rows[0] if rows else {}
 
+    async def fetch_patient(self, patient_id: str) -> dict[str, Any]:
+        """Fetch patient metadata for the frontend header and risk cards."""
+
+        if self.client is None:
+            return {}
+        if not _is_uuid_like(patient_id):
+            logger.warning("Cannot fetch patient for non-UUID patient_id.", extra={"patient_id": patient_id})
+            return {}
+
+        response = (
+            self.client.table("patients")
+            .select("id,name,date_of_birth,allergies,history,created_at,primary_doctor_id")
+            .eq("id", patient_id)
+            .limit(1)
+            .execute()
+        )
+        rows = response.data or []
+        return rows[0] if rows else {}
+
+    async def fetch_visit_details(self, visit_id: str) -> dict[str, Any]:
+        """Fetch one visit with parsed transcript history for the frontend visit view."""
+
+        if self.client is None:
+            return {}
+        if not _is_uuid_like(visit_id):
+            logger.warning("Cannot fetch visit details for non-UUID visit_id.", extra={"visit_id": visit_id})
+            return {}
+
+        response = (
+            self.client.table("visits")
+            .select("id,patient_id,doctor_id,transcript,soap_json,billing_codes,status,created_at")
+            .eq("id", visit_id)
+            .limit(1)
+            .execute()
+        )
+        rows = response.data or []
+        if not rows:
+            return {}
+
+        visit = rows[0]
+        transcript_history = _parse_transcript_history(visit.get("transcript"))
+        doctor_name = await self._fetch_doctor_name(visit.get("doctor_id"))
+        patient = await self.fetch_patient(visit.get("patient_id")) if visit.get("patient_id") else {}
+        return {
+            **visit,
+            "transcript_history": transcript_history,
+            "doctor_name": doctor_name,
+            "patient": patient,
+        }
+
     async def mark_visit_finalizing(self, visit_id: str) -> None:
         """Record the finish-time transition before SOAP generation begins."""
 
@@ -393,6 +443,25 @@ class SupabaseService:
             return _parse_voiceprint(doctor_rows[0].get("voiceprint"))
         except Exception:
             logger.exception("Failed to fetch visit doctor voiceprint", extra={"visit_id": visit_id})
+            return None
+
+    async def _fetch_doctor_name(self, doctor_id: str | None) -> str | None:
+        """Fetch the doctor's display name for visit detail and PDF export."""
+
+        if self.client is None or not doctor_id or not _is_uuid_like(doctor_id):
+            return None
+        try:
+            response = (
+                self.client.table("doctors")
+                .select("name")
+                .eq("id", doctor_id)
+                .limit(1)
+                .execute()
+            )
+            rows = response.data or []
+            return rows[0].get("name") if rows else None
+        except Exception:
+            logger.exception("Failed to fetch doctor name", extra={"doctor_id": doctor_id})
             return None
 
 

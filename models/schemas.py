@@ -49,6 +49,8 @@ class SoapNote(BaseModel):
     objective: str = Field(min_length=1)
     assessment: str = Field(min_length=1)
     plan: str = Field(min_length=1)
+    vitals_string: str = ""
+    active_medications: list[str] = Field(default_factory=list)
     icd10_codes: list[ICD10Code] = Field(default_factory=list)
 
 

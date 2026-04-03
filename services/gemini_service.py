@@ -104,12 +104,19 @@ class GeminiService:
             '"objective":"string",'
             '"assessment":"string",'
             '"plan":"string",'
+            '"vitals_string":"string",'
+            '"active_medications":["string"],'
             '"icd10_codes":[{"code":"string","description":"string"}]'
             "}\n\n"
             f"Visit ID: {visit_id}\n"
             f"Visit context: {context_json}\n"
             "Transcript:\n"
             f"{transcript_text}\n"
+            "\n"
+            "Rules:\n"
+            "- vitals_string should be a concise one-line summary of any vitals mentioned.\n"
+            "- active_medications should list currently relevant medications mentioned in the encounter.\n"
+            "- If no vitals or medications are present, return an empty string or empty list.\n"
         )
 
     def _parse_response(self, raw_text: str) -> SoapNote:
@@ -125,3 +132,4 @@ class GeminiService:
         except ValidationError as error:
             logger.exception("Gemini response failed schema validation.")
             raise RuntimeError("Gemini returned invalid SOAP JSON.") from error
+
