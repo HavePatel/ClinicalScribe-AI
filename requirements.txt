@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+pydantic
+tenacity
+groq
+pyannote.audio==4.0.4
+torch
+torchaudio
+pydub
+numpy
+soundfile
+resemblyzer
+supabase
+google-generativeai
