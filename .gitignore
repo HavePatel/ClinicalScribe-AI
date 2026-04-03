@@ -1,0 +1,21 @@
+.env
+venv/
+venv311/
+__pycache__/
+*.py[cod]
+*.log
+server.err.log
+server.log
+recovery/
+.pytest_cache/
+.mypy_cache/
+
+# Local test media and generated assets
+*.wav
+*.mp4
+sample.webm
+sample1.webm
+have-voiceprint.wav
+doctor-patient.mp4
+doctor-patient.wav
+doctor-patient1.mp4
