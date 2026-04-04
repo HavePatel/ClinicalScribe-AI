@@ -13,6 +13,8 @@ import { Card, CardContent } from "@/components/watermelon/Card"
 import { ShimmerButton } from "@/components/ui/shimmer-button"
 import { MinimalCarousel, CarouselCard } from "@/components/ui/minimal-carousel"
 import { authorizedJsonFetch } from "@/lib/backend"
+import { publicEnv } from "@/lib/env"
+import { createClient } from "@/lib/supabase/client"
 import { mapBackendPatient, type BackendPatient, type Patient, useMedicalStore } from "@/store/useMedicalStore"
 
 type ActiveQueueVisit = {
@@ -28,6 +30,7 @@ const INITIAL_NEW_PATIENT = { name: "", age: "", gender: "", phone: "" }
 export default function CommandCenterPage() {
   const router = useRouter()
   const searchParams = useSearchParams()
+  const supabase = useMemo(() => createClient(), [])
   const { session } = useAuth()
   const { toast } = useToast()
   const { setPatients, setCurrentPatient } = useMedicalStore()
@@ -93,6 +96,21 @@ export default function CommandCenterPage() {
     void loadQueueAndRoster()
   }, [loadQueueAndRoster])
 
+  const resolveAccessToken = useCallback(async () => {
+    if (session?.access_token) {
+      return session.access_token
+    }
+
+    const { data, error } = await supabase.auth.getUser()
+    if (error || !data.user) {
+      console.error("Fetch failed:", error || new Error("Missing authenticated user."))
+      return null
+    }
+
+    const { data: sessionData } = await supabase.auth.getSession()
+    return sessionData.session?.access_token ?? null
+  }, [session?.access_token, supabase])
+
   const normalizedSearch = searchQuery.trim().toLowerCase()
   const filteredQueue = useMemo(() => {
     if (!normalizedSearch) {
@@ -117,7 +135,8 @@ export default function CommandCenterPage() {
   ]
 
   const handleQueuePatient = async (patient: BackendPatient) => {
-    if (!session?.access_token || !patient.id) {
+    const accessToken = await resolveAccessToken()
+    if (!accessToken || !patient.id) {
       return
     }
 
@@ -130,7 +149,7 @@ export default function CommandCenterPage() {
     setIsSaving(true)
     try {
       const visitId = crypto.randomUUID()
-      await authorizedJsonFetch(session.access_token, `/visits/ensure/${visitId}?patient_id=${patient.id}`)
+      await authorizedJsonFetch(accessToken, `/visits/ensure/${visitId}?patient_id=${patient.id}`)
       await loadQueueAndRoster()
       setIsAddOpen(false)
       setReturningPatientId("")
@@ -148,7 +167,8 @@ export default function CommandCenterPage() {
   }
 
   const handleCreatePatient = async () => {
-    if (!session?.access_token) {
+    const accessToken = await resolveAccessToken()
+    if (!accessToken) {
       console.error("Fetch failed:", new Error("Missing authenticated session while creating patient."))
       return
     }
@@ -160,15 +180,43 @@ export default function CommandCenterPage() {
 
     setIsSaving(true)
     try {
-      const createdPatient = await authorizedJsonFetch<BackendPatient>(session.access_token, "/patients", {
-        method: "POST",
-        body: JSON.stringify({
-          name: newPatient.name.trim(),
-          age: newPatient.age ? Number(newPatient.age) : null,
-          gender: newPatient.gender || null,
-          phone: newPatient.phone || null,
-        }),
-      })
+      const patientData = {
+        name: newPatient.name.trim(),
+        age: newPatient.age ? Number(newPatient.age) : null,
+        gender: newPatient.gender || null,
+        phone: newPatient.phone || null,
+      }
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || publicEnv.backendUrl
+
+      console.log("API URL:", process.env.NEXT_PUBLIC_API_URL)
+
+      let response: Response
+      try {
+        console.log("Attempting to send data...")
+        response = await fetch(`${apiUrl}/patients`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(patientData),
+          cache: "no-store",
+        })
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Unknown network error"
+        console.error("Fetch failed:", err)
+        alert(`Network Error: ${message}`)
+        throw err
+      }
+
+      if (!response.ok) {
+        const message = await response.text()
+        throw new Error(message || `Request failed with ${response.status}`)
+      }
+
+      alert("Success!")
+
+      const createdPatient = (await response.json()) as BackendPatient
       await handleQueuePatient(createdPatient)
     } catch (error) {
       console.error("Fetch failed:", error)
@@ -180,6 +228,7 @@ export default function CommandCenterPage() {
 
   const handleAddPatientSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    console.log("Current Session:", session)
 
     try {
       if (admissionMode === "new") {
@@ -199,14 +248,15 @@ export default function CommandCenterPage() {
   }
 
   const handleSearchReturningPatients = async () => {
-    if (!session?.access_token || !returningPatientId.trim()) {
+    const accessToken = await resolveAccessToken()
+    if (!accessToken || !returningPatientId.trim()) {
       setSearchResults([])
       return
     }
 
     try {
       const results = await authorizedJsonFetch<BackendPatient[]>(
-        session.access_token,
+        accessToken,
         `/patients/search?q=${encodeURIComponent(returningPatientId.trim())}`,
       )
       setSearchResults(results || [])
