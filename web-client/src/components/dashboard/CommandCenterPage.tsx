@@ -1,5 +1,6 @@
-﻿"use client"
+"use client"
 
+import { createClientComponentClient } from "@supabase/auth-helpers-nextjs"
 import React, { useCallback, useEffect, useMemo, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import { Activity, CalendarCheck, Clock3, FileText, Plus, Search, ShieldCheck, UserCircle } from "lucide-react"
@@ -14,7 +15,6 @@ import { ShimmerButton } from "@/components/ui/shimmer-button"
 import { MinimalCarousel, CarouselCard } from "@/components/ui/minimal-carousel"
 import { authorizedJsonFetch } from "@/lib/backend"
 import { publicEnv } from "@/lib/env"
-import { createClient } from "@/lib/supabase/client"
 import { mapBackendPatient, type BackendPatient, type Patient, useMedicalStore } from "@/store/useMedicalStore"
 
 type ActiveQueueVisit = {
@@ -30,7 +30,7 @@ const INITIAL_NEW_PATIENT = { name: "", age: "", gender: "", phone: "" }
 export default function CommandCenterPage() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const supabase = useMemo(() => createClient(), [])
+  const supabase = useMemo(() => createClientComponentClient(), [])
   const { session } = useAuth()
   const { toast } = useToast()
   const { setPatients, setCurrentPatient } = useMedicalStore()
@@ -101,20 +101,39 @@ export default function CommandCenterPage() {
       return session.access_token
     }
 
-    const { data, error } = await supabase.auth.getUser()
-    if (error) {
-      console.error("Fetch failed:", error)
-      return null
+    const {
+      data: { user },
+      error: userError,
+    } = await supabase.auth.getUser()
+
+    console.log("User found:", user)
+
+    if (userError) {
+      console.error("Fetch failed:", userError)
     }
 
-    if (!data.user) {
+    if (!user) {
+      const {
+        data: { session: fallbackSession },
+      } = await supabase.auth.getSession()
+
+      if (!fallbackSession) {
+        const missingSessionError = new Error("Missing authenticated session")
+        console.error("Fetch failed:", missingSessionError)
+        throw missingSessionError
+      }
+
+      return fallbackSession.access_token ?? null
+    }
+
+    const { data: sessionData } = await supabase.auth.getSession()
+    if (!sessionData.session?.access_token) {
       const missingSessionError = new Error("Missing authenticated session")
       console.error("Fetch failed:", missingSessionError)
       throw missingSessionError
     }
 
-    const { data: sessionData } = await supabase.auth.getSession()
-    return sessionData.session?.access_token ?? null
+    return sessionData.session.access_token
   }, [session?.access_token, supabase])
 
   const normalizedSearch = searchQuery.trim().toLowerCase()
@@ -340,7 +359,7 @@ export default function CommandCenterPage() {
                     <div>
                       <h3 className="font-heading text-lg font-semibold text-navy">{patient.name}</h3>
                       <p className="text-sm text-navy/60">
-                        {patient.id.slice(0, 8)} • {patient.gender}, {patient.age || "--"}y
+                        {patient.id.slice(0, 8)} Ã¢â‚¬Â¢ {patient.gender}, {patient.age || "--"}y
                       </p>
                     </div>
                   </div>
@@ -361,7 +380,7 @@ export default function CommandCenterPage() {
                 </div>
 
                 <div className="rounded-xl bg-beige/40 px-4 py-3 text-xs text-navy/60">
-                  Visit ID {visit.id.slice(0, 8)} • queued {visit.created_at ? new Date(visit.created_at).toLocaleString() : "just now"}
+                  Visit ID {visit.id.slice(0, 8)} Ã¢â‚¬Â¢ queued {visit.created_at ? new Date(visit.created_at).toLocaleString() : "just now"}
                 </div>
 
                 <div className="mt-auto grid grid-cols-2 gap-3 pt-2">
