@@ -1,6 +1,6 @@
 "use client"
 
-import { createClientComponentClient } from "@supabase/auth-helpers-nextjs"
+import { createBrowserClient } from "@supabase/ssr"
 import React, { useCallback, useEffect, useMemo, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import { Activity, CalendarCheck, Clock3, FileText, Plus, Search, ShieldCheck, UserCircle } from "lucide-react"
@@ -30,7 +30,14 @@ const INITIAL_NEW_PATIENT = { name: "", age: "", gender: "", phone: "" }
 export default function CommandCenterPage() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const supabase = useMemo(() => createClientComponentClient(), [])
+  const supabase = useMemo(
+    () =>
+      createBrowserClient(
+        process.env.NEXT_PUBLIC_SUPABASE_URL!,
+        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+      ),
+    [],
+  )
   const { session } = useAuth()
   const { toast } = useToast()
   const { setPatients, setCurrentPatient } = useMedicalStore()
