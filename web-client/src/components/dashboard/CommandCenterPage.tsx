@@ -102,9 +102,15 @@ export default function CommandCenterPage() {
     }
 
     const { data, error } = await supabase.auth.getUser()
-    if (error || !data.user) {
-      console.error("Fetch failed:", error || new Error("Missing authenticated user."))
+    if (error) {
+      console.error("Fetch failed:", error)
       return null
+    }
+
+    if (!data.user) {
+      const missingSessionError = new Error("Missing authenticated session")
+      console.error("Fetch failed:", missingSessionError)
+      throw missingSessionError
     }
 
     const { data: sessionData } = await supabase.auth.getSession()
