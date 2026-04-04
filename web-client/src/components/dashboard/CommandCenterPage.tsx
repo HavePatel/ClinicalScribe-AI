@@ -139,6 +139,7 @@ export default function CommandCenterPage() {
       setNewPatient(INITIAL_NEW_PATIENT)
       toast({ type: "success", title: "Patient Queued", description: "The visit was added to the active queue." })
     } catch (error) {
+      console.error("Fetch failed:", error)
       console.error("Failed to queue patient:", error)
       setLoadError(error instanceof Error ? error.message : "Patient could not be added to the queue.")
     } finally {
@@ -147,7 +148,13 @@ export default function CommandCenterPage() {
   }
 
   const handleCreatePatient = async () => {
-    if (!session?.access_token || !newPatient.name.trim()) {
+    if (!session?.access_token) {
+      console.error("Fetch failed:", new Error("Missing authenticated session while creating patient."))
+      return
+    }
+
+    if (!newPatient.name.trim()) {
+      console.error("Fetch failed:", new Error("Patient name is required before enrollment."))
       return
     }
 
@@ -164,9 +171,30 @@ export default function CommandCenterPage() {
       })
       await handleQueuePatient(createdPatient)
     } catch (error) {
+      console.error("Fetch failed:", error)
       console.error("Failed to create patient:", error)
       setLoadError(error instanceof Error ? error.message : "Patient could not be created.")
       setIsSaving(false)
+    }
+  }
+
+  const handleAddPatientSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+
+    try {
+      if (admissionMode === "new") {
+        await handleCreatePatient()
+        return
+      }
+
+      if (!selectedReturningPatient) {
+        console.error("Fetch failed:", new Error("No returning patient selected for queueing."))
+        return
+      }
+
+      await handleQueuePatient(selectedReturningPatient)
+    } catch (error) {
+      console.error("Fetch failed:", error)
     }
   }
 
@@ -305,7 +333,7 @@ export default function CommandCenterPage() {
         onClose={() => setIsAddOpen(false)}
         title="Add Patient To Queue"
       >
-        <div className="space-y-5 pt-2">
+        <form className="space-y-5 pt-2" onSubmit={(event) => void handleAddPatientSubmit(event)}>
           <div className="grid grid-cols-2 gap-2 rounded-xl bg-beige/50 p-1">
             <button
               className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors ${admissionMode === "new" ? "bg-white text-navy shadow-sm" : "text-navy/60"}`}
@@ -363,7 +391,7 @@ export default function CommandCenterPage() {
                     placeholder="Paste a patient UUID or type a name"
                     value={returningPatientId}
                   />
-                  <Button className="bg-[#2F4156] text-white hover:bg-[#2F4156]/90" onClick={handleSearchReturningPatients}>
+                  <Button className="bg-[#2F4156] text-white hover:bg-[#2F4156]/90" onClick={handleSearchReturningPatients} type="button">
                     Search
                   </Button>
                 </div>
@@ -394,22 +422,22 @@ export default function CommandCenterPage() {
           )}
 
           <div className="flex justify-end gap-3 border-t border-teal/10 pt-4">
-            <Button onClick={() => setIsAddOpen(false)} variant="ghost">Cancel</Button>
+            <Button onClick={() => setIsAddOpen(false)} type="button" variant="ghost">Cancel</Button>
             {admissionMode === "new" ? (
-              <Button className="bg-teal text-white hover:bg-teal/90" disabled={isSaving || !newPatient.name.trim()} onClick={handleCreatePatient}>
+              <Button className="bg-teal text-white hover:bg-teal/90" disabled={isSaving || !newPatient.name.trim()} type="submit">
                 {isSaving ? "Saving..." : "Enroll & Queue"}
               </Button>
             ) : (
               <Button
                 className="bg-teal text-white hover:bg-teal/90"
                 disabled={isSaving || !selectedReturningPatient?.id}
-                onClick={() => selectedReturningPatient && void handleQueuePatient(selectedReturningPatient)}
+                type="submit"
               >
                 {isSaving ? "Saving..." : "Queue Patient"}
               </Button>
             )}
           </div>
-        </div>
+        </form>
       </Dialog>
     </div>
   )

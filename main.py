@@ -56,18 +56,11 @@ app = FastAPI(title="ClinicalScribe AI")
 
 HEARTBEAT_SECONDS = int(os.getenv("HEARTBEAT_SECONDS", "10"))
 SESSION_GRACE_SECONDS = int(os.getenv("SESSION_GRACE_SECONDS", "60"))
-FRONTEND_ORIGINS = [
+CORS_ORIGINS = [
     origin.strip()
-    for origin in os.getenv(
-        "FRONTEND_ORIGINS",
-        "http://localhost:3000,http://127.0.0.1:3000",
-    ).split(",")
+    for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
     if origin.strip()
 ]
-FRONTEND_ORIGIN_REGEX = os.getenv(
-    "FRONTEND_ORIGIN_REGEX",
-    r"https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-)
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "groq").lower()
 
 supabase_service = SupabaseService()
@@ -116,8 +109,7 @@ def age_to_birthdate(age: int | None) -> str | None:
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=FRONTEND_ORIGINS,
-    allow_origin_regex=FRONTEND_ORIGIN_REGEX,
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
