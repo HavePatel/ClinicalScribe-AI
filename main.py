@@ -31,10 +31,11 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 from pipeline.audio_handler import (
-    APPROX_BYTES_PER_SECOND,
+    FINAL_PASS_CONTEXT_SECONDS,
     VisitSession,
     audio_is_silent,
     build_contextual_segment,
+    extract_audio_window,
     save_recovery_audio,
     validate_audio_chunk,
 )
@@ -207,24 +208,56 @@ async def process_visit_buffer(
     session: VisitSession,
     pipeline: ClinicalPipeline,
     audio_snapshot: bytes,
+    input_format: str | None = None,
     clear_processing_task: bool = True,
     timestamp_offset: float = 0.0,
-) -> None:
+    emit_responses: bool = True,
+    replace_existing: bool = False,
+) -> bool:
     """Process one 5-second window without blocking the ingest loop."""
 
     started_at = perf_counter()
+    resolved_input_format = input_format or session.input_format
     try:
-        # FIX 4: Pipeline crash prevention - wrap entire processing pipeline
+        if not validate_audio_chunk(audio_snapshot, resolved_input_format):
+            should_warn = session.register_skipped_chunk()
+            logger.warning(
+                "Skipping corrupted audio chunk",
+                extra={
+                    "visit_id": session.visit_id,
+                    "input_format": resolved_input_format,
+                    "chunk_size": len(audio_snapshot),
+                    "skipped_chunk_count": session.skipped_chunk_count,
+                    "received_chunk_count": session.received_chunk_count,
+                    "corruption_rate": round(
+                        session.skipped_chunk_count / max(session.received_chunk_count, 1),
+                        3,
+                    ),
+                },
+            )
+            if should_warn:
+                await safe_send_json(
+                    websocket,
+                    {
+                        "type": "warning",
+                        "visit_id": session.visit_id,
+                        "message": "Audio corruption rate is elevated. The stream is continuing.",
+                    },
+                )
+            return False
+
         stream_responses = await pipeline.process_audio_segment(
             audio_snapshot,
-            input_format=session.input_format,
+            input_format=resolved_input_format,
             timestamp_offset=timestamp_offset,
+            replace_existing=replace_existing,
         )
-        for response in stream_responses:
-            if not await safe_send_json(websocket, response.model_dump()):
-                return
+        if emit_responses:
+            for response in stream_responses:
+                if not await safe_send_json(websocket, response.model_dump()):
+                    return False
+        return True
     except Exception as error:
-        # FIX 4: Pipeline crash prevention - log error but don't crash session
         failure = error.args[0] if error.args else None
         if isinstance(failure, ProcessingFailure):
             await safe_send_json(
@@ -238,7 +271,7 @@ async def process_visit_buffer(
             )
         else:
             logger.warning(f"Audio processing pipeline failed: {error}", extra={"visit_id": session.visit_id, "error": str(error)})
-            # Don't send error to client for processing failures - just log and continue
+        return False
     finally:
         if clear_processing_task:
             session.processing_task = None
@@ -246,6 +279,73 @@ async def process_visit_buffer(
             "Chunk lifecycle complete",
             extra={"visit_id": session.visit_id, "latency_ms": round((perf_counter() - started_at) * 1000, 2)},
         )
+
+
+async def process_buffered_window(
+    websocket: WebSocket,
+    session: VisitSession,
+    pipeline: ClinicalPipeline,
+    *,
+    clear_processing_task: bool = True,
+    emit_responses: bool = True,
+    replace_existing: bool = False,
+    force_from_start: bool = False,
+) -> bool:
+    """Build a decodable window from the full recording before handing it to STT."""
+
+    full_audio = await session.full_session_audio.snapshot()
+    if not full_audio:
+        if clear_processing_task:
+            session.processing_task = None
+        return False
+
+    start_seconds = 0.0 if force_from_start else max(session.processed_audio_seconds - FINAL_PASS_CONTEXT_SECONDS, 0.0)
+    try:
+        audio_window, effective_start_seconds, total_duration_seconds = extract_audio_window(
+            full_audio,
+            input_format=session.input_format,
+            start_seconds=start_seconds,
+        )
+    except Exception as error:
+        should_warn = session.register_skipped_chunk()
+        logger.warning(
+            "Failed to build buffered audio window",
+            extra={
+                "visit_id": session.visit_id,
+                "error": str(error),
+                "skipped_chunk_count": session.skipped_chunk_count,
+                "received_chunk_count": session.received_chunk_count,
+                "corruption_rate": round(session.skipped_chunk_count / max(session.received_chunk_count, 1), 3),
+            },
+        )
+        if should_warn:
+            await safe_send_json(
+                websocket,
+                {
+                    "type": "warning",
+                    "visit_id": session.visit_id,
+                    "message": "Audio corruption rate is elevated. The stream is continuing.",
+                },
+            )
+        if clear_processing_task:
+            session.processing_task = None
+        return False
+
+    processed = await process_visit_buffer(
+        websocket,
+        session,
+        pipeline,
+        audio_window,
+        input_format="wav",
+        clear_processing_task=clear_processing_task,
+        timestamp_offset=0.0 if force_from_start else session.processed_audio_seconds - effective_start_seconds,
+        emit_responses=emit_responses,
+        replace_existing=replace_existing,
+    )
+    if processed and total_duration_seconds > session.processed_audio_seconds:
+        session.processed_audio_seconds = total_duration_seconds
+        session.reset_processing_window()
+    return processed
 
 
 async def process_pending_segments(
@@ -297,11 +397,11 @@ async def flush_buffered_audio(
 ) -> None:
     """Force-process any buffered audio that has not yet crossed the size threshold."""
 
-    audio_snapshot = await session.audio_buffer.snapshot()
-    if not audio_snapshot:
+    buffered_size = await session.audio_buffer.size()
+    if buffered_size <= 0:
         return
     await session.audio_buffer.reset()
-    await process_visit_buffer(websocket, session, pipeline, audio_snapshot)
+    await process_buffered_window(websocket, session, pipeline)
 
 
 def apply_stream_config(session: VisitSession, text: str) -> bool:
@@ -317,7 +417,18 @@ def apply_stream_config(session: VisitSession, text: str) -> bool:
 
     session.input_format = str(payload.get("audio_format", session.input_format)).lower()
     session.stream_mode = str(payload.get("stream_mode", session.stream_mode)).lower()
+    chunk_ms = payload.get("chunk_ms")
+    if isinstance(chunk_ms, int) and chunk_ms > 0:
+        session.configured_chunk_ms = chunk_ms
     return True
+
+
+def is_finish_message(text: str) -> bool:
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return payload.get("action") == "FINISH" or payload.get("type") == "FINISH_VISIT"
 
 
 @app.get("/health")
@@ -556,6 +667,15 @@ async def stream_audio_websocket(websocket: WebSocket, visit_id: str) -> None:
                         await session.processing_task
                     elif session.stream_mode != "segment":
                         await flush_buffered_audio(websocket, session, pipeline)
+                    if is_finish_message(text):
+                        await process_buffered_window(
+                            websocket,
+                            session,
+                            pipeline,
+                            emit_responses=False,
+                            replace_existing=True,
+                            force_from_start=True,
+                        )
                     if await pipeline.handle_control_message(text):
                         await safe_send_json(websocket, {"type": "visit_finalizing", "visit_id": visit_id})
                         summary_payload = await supabase_service.fetch_visit_summary_payload(visit_id)
@@ -584,10 +704,6 @@ async def stream_audio_websocket(websocket: WebSocket, visit_id: str) -> None:
                 logger.warning("Lost or empty audio packet", extra={"visit_id": visit_id})
                 continue
 
-            # FIX 1: Audio chunk validation - skip invalid chunks
-            if not validate_audio_chunk(chunk, session.input_format):
-                continue  # Skip invalid chunk silently
-
             if not session.visit_bootstrapped:
                 patient_id = websocket.query_params.get("patient_id")
                 await supabase_service.ensure_visit_exists(
@@ -602,9 +718,9 @@ async def stream_audio_websocket(websocket: WebSocket, visit_id: str) -> None:
                 if session.mark_audio_activity(silent=audio_is_silent(chunk, input_format=session.input_format)):
                     await safe_send_json(websocket, {"type": "warning", "message": "No audio detected"})
 
+                session.register_received_chunk()
                 if session.stream_mode == "segment":
                     await session.enqueue_segment(chunk)
-                    # Also collect for final full pass
                     await session.full_session_audio.append(chunk)
                     if session.processing_task is None:
                         session.processing_task = asyncio.create_task(
@@ -612,50 +728,53 @@ async def stream_audio_websocket(websocket: WebSocket, visit_id: str) -> None:
                         )
                     continue
 
-            # FIX 2: Add to buffer instead of immediate processing
                 await session.audio_buffer.append(chunk)
-                # Also collect for final full pass
                 await session.full_session_audio.append(chunk)
 
-                # FIX 2: Process when buffer reaches threshold (now 3 seconds instead of 5)
-                if session.processing_task is None and await session.audio_buffer.ready_for_processing():
-                    audio_snapshot = await session.audio_buffer.snapshot()
+                buffered_size = await session.audio_buffer.size()
+                if session.processing_task is None and session.ready_for_processing(buffered_size):
                     await session.audio_buffer.reset()
-                    # FIX 8: Logging improvements
-                    logger.info("Processing buffered audio", extra={"visit_id": visit_id, "buffer_size_bytes": len(audio_snapshot)})
+                    logger.info(
+                        "Processing buffered audio window",
+                        extra={
+                            "visit_id": visit_id,
+                            "buffered_size_bytes": buffered_size,
+                            "buffered_chunk_count": session.buffered_chunk_count,
+                        },
+                    )
                     session.processing_task = asyncio.create_task(
-                        process_visit_buffer(websocket, session, pipeline, audio_snapshot)
+                        process_buffered_window(websocket, session, pipeline)
                     )
             except Exception as error:
-                # FIX 5: WebSocket stability - log error but don't close connection
                 logger.warning(f"Audio processing error for chunk: {error}", extra={"visit_id": visit_id, "error": str(error)})
-                # Continue processing - don't send error to client for individual chunk failures
     except WebSocketDisconnect:
         logger.info("Client disconnected", extra={"visit_id": visit_id})
         if session.processing_task is not None:
             with suppress(asyncio.CancelledError):
                 await session.processing_task
 
-        # FIX 6: Final transcription fallback - process any remaining buffered audio
         try:
-            remaining_audio = await session.audio_buffer.snapshot()
-            if remaining_audio and len(remaining_audio) > 1024:  # Only if meaningful amount remains
-                logger.info("Processing final buffered audio on disconnect", extra={"visit_id": visit_id, "buffer_size": len(remaining_audio)})
-                await process_visit_buffer(websocket, session, pipeline, remaining_audio, clear_processing_task=False)
+            remaining_audio_size = await session.audio_buffer.size()
+            if remaining_audio_size > 0:
+                logger.info("Processing final buffered audio on disconnect", extra={"visit_id": visit_id, "buffer_size": remaining_audio_size})
+                await session.audio_buffer.reset()
+                await process_buffered_window(websocket, session, pipeline, clear_processing_task=False)
         except Exception as error:
             logger.warning(f"Failed to process final buffered audio: {error}", extra={"visit_id": visit_id, "error": str(error)})
 
-        # FIX 3: Final full pass - combine all audio and re-transcribe once
         try:
             full_audio = await session.full_session_audio.snapshot()
-            if full_audio and len(full_audio) > 1024:  # Only if meaningful session
-                # Check if session is not too long (e.g., max 5 minutes worth of audio)
-                approx_seconds = len(full_audio) / APPROX_BYTES_PER_SECOND
-                if approx_seconds <= 300:  # 5 minutes max
-                    logger.info("Processing final full pass transcription", extra={"visit_id": visit_id, "session_duration_seconds": approx_seconds})
-                    await process_visit_buffer(websocket, session, pipeline, full_audio, clear_processing_task=False, timestamp_offset=0.0)
-                else:
-                    logger.info("Skipping final full pass for long session", extra={"visit_id": visit_id, "session_duration_seconds": approx_seconds})
+            if full_audio and len(full_audio) > 1024:
+                logger.info("Processing final full pass transcription", extra={"visit_id": visit_id, "audio_size_bytes": len(full_audio)})
+                await process_buffered_window(
+                    websocket,
+                    session,
+                    pipeline,
+                    clear_processing_task=False,
+                    emit_responses=False,
+                    replace_existing=True,
+                    force_from_start=True,
+                )
         except Exception as error:
             logger.warning(f"Failed to process final full pass: {error}", extra={"visit_id": visit_id, "error": str(error)})
 

@@ -3,8 +3,6 @@ import os
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
-import soundfile as sf
-import torch
 
 from pipeline.audio_handler import ensure_wav_file
 from utils.logger import get_logger
@@ -25,25 +23,44 @@ class PyannoteDiarizer:
         self.model_name = os.getenv("PYANNOTE_MODEL", "pyannote/speaker-diarization-3.1")
         self.device = os.getenv("PYANNOTE_DEVICE", "cpu")
         self.token = os.getenv("HUGGINGFACE_TOKEN", "")
+        self.enabled = os.getenv("ENABLE_DIARIZATION", "true").lower() not in {"0", "false", "no"}
         self._pipeline = None
 
     def _get_pipeline(self):
+        if not self.enabled:
+            raise RuntimeError("Diarization disabled by configuration.")
         if self._pipeline is None:
-            from pyannote.audio import Pipeline
+            try:
+                import torch
+                from pyannote.audio import Pipeline
+            except Exception as error:
+                raise RuntimeError("Optional diarization dependencies are unavailable.") from error
 
             self._pipeline = Pipeline.from_pretrained(self.model_name, token=self.token)
             self._pipeline.to(torch.device(self.device))
         return self._pipeline
 
     async def diarize(self, audio_bytes: bytes, input_format: str = "webm") -> list[SpeakerSegment]:
+        if not self.enabled:
+            return []
         wav_path = ensure_wav_file(audio_bytes, input_format=input_format)
         try:
-            diarization = await asyncio.to_thread(self._run_pipeline, wav_path)
+            try:
+                diarization = await asyncio.to_thread(self._run_pipeline, wav_path)
+            except Exception as error:
+                logger.warning(
+                    "Diarization unavailable; continuing without speaker labels.",
+                    extra={"error": str(error)},
+                )
+                return []
             return diarization
         finally:
             wav_path.unlink(missing_ok=True)
 
     def _run_pipeline(self, wav_path):
+        import soundfile as sf
+        import torch
+
         pipeline = self._get_pipeline()
         waveform, sample_rate = sf.read(str(wav_path), dtype="float32")
         if waveform.ndim == 1:

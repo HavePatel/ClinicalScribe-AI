@@ -93,6 +93,7 @@ class ClinicalPipeline:
         audio_bytes: bytes,
         input_format: str = "webm",
         timestamp_offset: float = 0.0,
+        replace_existing: bool = False,
     ) -> list[StreamResponse]:
         """Process one buffered chunk through STT, diarization, and enrichment."""
 
@@ -156,7 +157,10 @@ class ClinicalPipeline:
             timestamp_offset=timestamp_offset,
         )
         try:
-            await self.supabase_service.save_stream_responses(self.visit_id, responses)
+            if replace_existing:
+                await self.supabase_service.replace_stream_responses(self.visit_id, responses)
+            else:
+                await self.supabase_service.save_stream_responses(self.visit_id, responses)
             for response in responses:
                 if response.is_final:
                     await self.supabase_service.upsert_visit_progress(self.visit_id, response)

@@ -15,8 +15,9 @@ from utils.logger import get_logger
 logger = get_logger("clinical_scribe.audio")
 
 AUDIO_SEGMENT_SECONDS = int(os.getenv("AUDIO_SEGMENT_SECONDS", "5"))
-# Improved buffering: combine 2-3 chunks (6 seconds) for better reliability
 AUDIO_BUFFER_SECONDS = int(os.getenv("AUDIO_BUFFER_SECONDS", "6"))
+MIN_PROCESSING_SECONDS = float(os.getenv("MIN_PROCESSING_SECONDS", "5"))
+MIN_BUFFERED_CHUNKS = int(os.getenv("MIN_BUFFERED_CHUNKS", "2"))
 SILENCE_WARNING_SECONDS = int(os.getenv("SILENCE_WARNING_SECONDS", "10"))
 MEMORY_SPILL_THRESHOLD_BYTES = int(
     os.getenv("MEMORY_SPILL_THRESHOLD_BYTES", str(25 * 1024 * 1024))
@@ -27,6 +28,9 @@ INPUT_AUDIO_FORMAT = os.getenv("INPUT_AUDIO_FORMAT", "webm")
 RECOVERY_DIR = Path(os.getenv("RECOVERY_DIR", "recovery"))
 SILENCE_RMS_THRESHOLD = int(os.getenv("SILENCE_RMS_THRESHOLD", "100"))
 SEGMENT_CONTEXT_SECONDS = float(os.getenv("SEGMENT_CONTEXT_SECONDS", "2.0"))
+FINAL_PASS_CONTEXT_SECONDS = float(os.getenv("FINAL_PASS_CONTEXT_SECONDS", "1.0"))
+CORRUPTION_WARNING_RATE = float(os.getenv("CORRUPTION_WARNING_RATE", "0.3"))
+CORRUPTION_WARNING_MIN_EVENTS = int(os.getenv("CORRUPTION_WARNING_MIN_EVENTS", "3"))
 
 
 @dataclass
@@ -156,6 +160,24 @@ def validate_audio_chunk(chunk: bytes, input_format: str = INPUT_AUDIO_FORMAT) -
         return False
 
 
+def extract_audio_window(
+    audio_bytes: bytes,
+    input_format: str = INPUT_AUDIO_FORMAT,
+    start_seconds: float = 0.0,
+) -> tuple[bytes, float, float]:
+    """Extract a normalized WAV window from a larger recording buffer."""
+
+    audio = AudioSegment.from_file(io.BytesIO(audio_bytes), format=input_format)
+    audio = audio.set_frame_rate(16000).set_channels(1)
+    total_duration_seconds = max(len(audio) / 1000.0, 0.0)
+    effective_start_seconds = min(max(start_seconds, 0.0), total_duration_seconds)
+    window = audio[int(effective_start_seconds * 1000) :]
+
+    output = io.BytesIO()
+    window.export(output, format="wav")
+    return output.getvalue(), effective_start_seconds, total_duration_seconds
+
+
 def build_contextual_segment(
     previous_segment: bytes | None,
     current_segment: bytes,
@@ -211,8 +233,12 @@ class VisitSession:
     processing_task: asyncio.Task | None = None
     input_format: str = INPUT_AUDIO_FORMAT
     stream_mode: str = "buffered"
-    # New: Collect all audio for final full pass transcription
     full_session_audio: AudioBuffer = field(default_factory=AudioBuffer)
+    buffered_chunk_count: int = 0
+    received_chunk_count: int = 0
+    skipped_chunk_count: int = 0
+    processed_audio_seconds: float = 0.0
+    configured_chunk_ms: int = 0
 
     def touch(self) -> None:
         self.last_client_seen = time.monotonic()
@@ -243,3 +269,33 @@ class VisitSession:
 
     def has_pending_segments(self) -> bool:
         return not self.pending_segments.empty()
+
+    def register_received_chunk(self) -> None:
+        self.received_chunk_count += 1
+        self.buffered_chunk_count += 1
+
+    def reset_processing_window(self) -> None:
+        self.buffered_chunk_count = 0
+
+    def ready_for_processing(self, buffered_size_bytes: int) -> bool:
+        approx_seconds = max(buffered_size_bytes / APPROX_BYTES_PER_SECOND, 0.0)
+        if self.configured_chunk_ms > 0:
+            approx_seconds = max(
+                approx_seconds,
+                (self.buffered_chunk_count * self.configured_chunk_ms) / 1000.0,
+            )
+        return (
+            self.buffered_chunk_count >= MIN_BUFFERED_CHUNKS
+            and approx_seconds >= MIN_PROCESSING_SECONDS
+        )
+
+    def register_skipped_chunk(self) -> bool:
+        self.skipped_chunk_count += 1
+        if self.received_chunk_count < CORRUPTION_WARNING_MIN_EVENTS:
+            return False
+
+        corruption_rate = self.skipped_chunk_count / max(self.received_chunk_count, 1)
+        return (
+            self.skipped_chunk_count >= CORRUPTION_WARNING_MIN_EVENTS
+            and corruption_rate >= CORRUPTION_WARNING_RATE
+        )
