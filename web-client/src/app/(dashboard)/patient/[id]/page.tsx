@@ -1,4 +1,6 @@
-﻿"use client"
+"use client"
+
+export const dynamic = "force-dynamic"
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useParams, useRouter } from "next/navigation"
@@ -752,4 +754,3 @@ function mergePatientDetails(...patients: Array<Patient | null | undefined>): Pa
     visits: mergedVisits,
   }
 }
-

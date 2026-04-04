@@ -1,4 +1,6 @@
-﻿"use client"
+"use client"
+
+export const dynamic = "force-dynamic"
 
 import React, { useCallback, useEffect, useMemo, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
@@ -260,4 +262,3 @@ export default function PatientsPage() {
     </div>
   )
 }
-

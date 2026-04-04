@@ -1,4 +1,6 @@
-﻿"use client"
+"use client"
+
+export const dynamic = "force-dynamic"
 
 import React, { useEffect, useMemo, useState } from "react"
 
