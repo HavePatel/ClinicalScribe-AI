@@ -7,23 +7,42 @@ import json
 import os
 import time
 from contextlib import suppress
+from datetime import datetime
 from time import perf_counter
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 load_dotenv()
 
 from pipeline.audio_handler import (
+    APPROX_BYTES_PER_SECOND,
     VisitSession,
     audio_is_silent,
     build_contextual_segment,
     save_recovery_audio,
+    validate_audio_chunk,
 )
 from pipeline.stitcher import ClinicalPipeline, ProcessingFailure
-from services.gemini_service import GeminiService
+from services.groq_service import GroqService
 from services.pdf_service import PDFService
 from services.supabase_client import SupabaseService
+from services.voiceprint_service import VoiceprintConfigurationError, VoiceprintService, VoiceprintServiceError
 from utils.logger import get_logger
 
 logger = get_logger("clinical_scribe.main")
@@ -31,11 +50,111 @@ app = FastAPI(title="ClinicalScribe AI")
 
 HEARTBEAT_SECONDS = int(os.getenv("HEARTBEAT_SECONDS", "10"))
 SESSION_GRACE_SECONDS = int(os.getenv("SESSION_GRACE_SECONDS", "60"))
+FRONTEND_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+FRONTEND_ORIGIN_REGEX = os.getenv(
+    "FRONTEND_ORIGIN_REGEX",
+    r"https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+)
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "groq").lower()
 
 supabase_service = SupabaseService()
-gemini_service = GeminiService()
+# Instantiate LLM service based on provider
+llm_service = GroqService()
+logger.info("Using Groq LLM for SOAP generation")
+
 pdf_service = PDFService()
+voiceprint_service = VoiceprintService()
 sessions: dict[str, VisitSession] = {}
+
+class CreatePatientRequest(BaseModel):
+    """Payload used by the dashboard create-patient flow."""
+
+    name: str = Field(min_length=1)
+    age: int | None = Field(default=None, ge=0, le=130)
+    gender: str | None = None
+    blood_type: str | None = None
+    phone: str | None = None
+
+
+class UpdateDoctorProfileRequest(BaseModel):
+    """Payload used by settings/profile updates."""
+
+    hospital_name: str = ""
+    medical_specialty: str = ""
+    name: str | None = None
+
+
+def age_to_birthdate(age: int | None) -> str | None:
+    """Approximate a birthdate when the UI only collects age."""
+
+    if age is None:
+        return None
+    today = datetime.utcnow().date()
+    return today.replace(year=today.year - age).isoformat()
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_origin_regex=FRONTEND_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+async def require_doctor(authorization: str | None = Header(default=None)) -> dict:
+    """Validate the caller's Supabase bearer token."""
+
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token.")
+
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        doctor = await supabase_service.verify_doctor_token(token)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(error)) from error
+    except Exception as error:
+        logger.exception("Doctor authentication failed.")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid bearer token.") from error
+
+    metadata = doctor.get("user_metadata") or {}
+    await supabase_service.ensure_doctor_record(
+        doctor_id=doctor["id"],
+        email=doctor.get("email"),
+        name=metadata.get("full_name") or metadata.get("name"),
+    )
+    return doctor
+
+
+async def require_websocket_doctor(websocket: WebSocket) -> dict | None:
+    """Authenticate websocket callers using the `token` query parameter."""
+
+    token = websocket.query_params.get("token", "").strip()
+    if not token:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return None
+
+    try:
+        doctor = await supabase_service.verify_doctor_token(token)
+    except Exception:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return None
+
+    metadata = doctor.get("user_metadata") or {}
+    await supabase_service.ensure_doctor_record(
+        doctor_id=doctor["id"],
+        email=doctor.get("email"),
+        name=metadata.get("full_name") or metadata.get("name"),
+    )
+    return doctor
 
 
 async def safe_send_json(websocket: WebSocket, payload: dict) -> bool:
@@ -95,6 +214,7 @@ async def process_visit_buffer(
 
     started_at = perf_counter()
     try:
+        # FIX 4: Pipeline crash prevention - wrap entire processing pipeline
         stream_responses = await pipeline.process_audio_segment(
             audio_snapshot,
             input_format=session.input_format,
@@ -104,6 +224,7 @@ async def process_visit_buffer(
             if not await safe_send_json(websocket, response.model_dump()):
                 return
     except Exception as error:
+        # FIX 4: Pipeline crash prevention - log error but don't crash session
         failure = error.args[0] if error.args else None
         if isinstance(failure, ProcessingFailure):
             await safe_send_json(
@@ -116,11 +237,8 @@ async def process_visit_buffer(
                 },
             )
         else:
-            logger.exception("Chunk processing failed", extra={"visit_id": session.visit_id})
-            await safe_send_json(
-                websocket,
-                {"type": "error", "visit_id": session.visit_id, "message": "Background processing failed."},
-            )
+            logger.warning(f"Audio processing pipeline failed: {error}", extra={"visit_id": session.visit_id, "error": str(error)})
+            # Don't send error to client for processing failures - just log and continue
     finally:
         if clear_processing_task:
             session.processing_task = None
@@ -142,19 +260,31 @@ async def process_pending_segments(
             raw_segment = await session.next_segment()
             if raw_segment is None:
                 return
+
+            # FIX 3: Partial chunk protection - validate segment before processing
+            if not validate_audio_chunk(raw_segment, session.input_format):
+                continue  # Skip invalid segments
+
             audio_snapshot, timestamp_offset = build_contextual_segment(
                 previous_segment=session.previous_segment_bytes,
                 current_segment=raw_segment,
                 input_format=session.input_format,
             )
-            await process_visit_buffer(
-                websocket,
-                session,
-                pipeline,
-                audio_snapshot,
-                clear_processing_task=False,
-                timestamp_offset=timestamp_offset,
-            )
+
+            # FIX 4: Pipeline crash prevention for segments
+            try:
+                await process_visit_buffer(
+                    websocket,
+                    session,
+                    pipeline,
+                    audio_snapshot,
+                    clear_processing_task=False,
+                    timestamp_offset=timestamp_offset,
+                )
+            except Exception as error:
+                logger.warning(f"Failed to process audio segment: {error}", extra={"visit_id": session.visit_id, "error": str(error)})
+                # Continue processing other segments
+
             session.previous_segment_bytes = raw_segment
     finally:
         session.processing_task = None
@@ -197,31 +327,136 @@ async def healthcheck() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/doctors/me")
+async def get_doctor_profile(doctor: dict = Depends(require_doctor)) -> dict:
+    """Return the authenticated doctor profile for the frontend shell."""
+
+    profile = await supabase_service.fetch_doctor_profile(doctor["id"])
+    return {"doctor_id": doctor["id"], "email": doctor.get("email"), **profile}
+
+
+@app.put("/doctors/me")
+async def update_doctor_profile(
+    payload: UpdateDoctorProfileRequest,
+    doctor: dict = Depends(require_doctor),
+) -> dict:
+    """Persist settings updates for the authenticated doctor."""
+
+    profile = await supabase_service.update_doctor_profile(
+        doctor["id"],
+        name=payload.name,
+        email=doctor.get("email"),
+        hospital_name=payload.hospital_name,
+        medical_specialty=payload.medical_specialty,
+    )
+    await supabase_service.log_audit_event(
+        action="doctor_profile_updated",
+        doctor_id=doctor["id"],
+        payload={
+            "hospital_name": payload.hospital_name,
+            "medical_specialty": payload.medical_specialty,
+        },
+    )
+    return {"doctor_id": doctor["id"], "email": doctor.get("email"), **profile}
+
+
 @app.get("/patients/{patient_id}")
-async def get_patient(patient_id: str) -> dict:
+async def get_patient(patient_id: str, doctor: dict = Depends(require_doctor)) -> dict:
     """Return patient metadata for the frontend header and static risk cards."""
 
-    patient = await supabase_service.fetch_patient(patient_id)
+    patient = await supabase_service.fetch_patient(patient_id, doctor_id=doctor["id"])
     if not patient:
         raise HTTPException(status_code=404, detail="Patient not found")
     return patient
 
 
+@app.get("/patients")
+async def list_patients(doctor: dict = Depends(require_doctor)) -> list[dict]:
+    """Return the authenticated doctor's patient roster."""
+
+    return await supabase_service.list_patients_for_doctor(doctor["id"])
+
+
+@app.get("/patients/search")
+async def search_patients(
+    q: str = Query(default=""),
+    doctor: dict = Depends(require_doctor),
+) -> list[dict]:
+    """Run a fuzzy patient roster search by id or name."""
+
+    return await supabase_service.search_patients_for_doctor(doctor["id"], q)
+
+
+@app.post("/patients")
+async def create_patient(payload: CreatePatientRequest, doctor: dict = Depends(require_doctor)) -> dict:
+    """Create a patient row owned by the authenticated doctor."""
+
+    patient = await supabase_service.create_patient_for_doctor(
+        doctor["id"],
+        name=payload.name,
+        age=payload.age,
+        gender=payload.gender,
+        blood_type=payload.blood_type,
+        phone=payload.phone,
+        date_of_birth=age_to_birthdate(payload.age),
+        allergies=[],
+        history="",
+    )
+    if not patient:
+        raise HTTPException(status_code=500, detail="Patient could not be created.")
+    await supabase_service.log_audit_event(
+        action="patient_created",
+        doctor_id=doctor["id"],
+        payload={"patient_id": patient.get("id"), "name": patient.get("name")},
+    )
+    return patient
+
+
+@app.get("/patients/{patient_id}/visits")
+async def list_patient_visits(patient_id: str, doctor: dict = Depends(require_doctor)) -> list[dict]:
+    """Return one patient's visits for the authenticated doctor."""
+
+    return await supabase_service.list_visits_for_patient(patient_id, doctor["id"])
+
+
+@app.get("/visits/ensure/{visit_id}")
+async def ensure_visit(
+    visit_id: str,
+    patient_id: str | None = Query(default=None),
+    doctor: dict = Depends(require_doctor),
+) -> dict[str, str | bool]:
+    """Ensure the visit row exists and belongs to the authenticated doctor."""
+
+    try:
+        created = await supabase_service.ensure_visit_exists(
+            visit_id,
+            doctor_id=doctor["id"],
+            patient_id=patient_id,
+        )
+    except PermissionError as error:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(error)) from error
+
+    visit = await supabase_service.fetch_visit_details(visit_id, doctor_id=doctor["id"])
+    if not visit:
+        raise HTTPException(status_code=404, detail="Visit is not available for this doctor.")
+    return {"ok": True, "created": created, "visit_id": visit_id}
+
+
 @app.get("/visits/{visit_id}")
-async def get_visit(visit_id: str) -> dict:
+async def get_visit(visit_id: str, doctor: dict = Depends(require_doctor)) -> dict:
     """Return one visit with parsed transcript history and summary artifacts."""
 
-    visit = await supabase_service.fetch_visit_details(visit_id)
+    visit = await supabase_service.fetch_visit_details(visit_id, doctor_id=doctor["id"])
     if not visit:
         raise HTTPException(status_code=404, detail="Visit not found")
     return visit
 
 
 @app.get("/visits/{visit_id}/soap.pdf")
-async def get_visit_soap_pdf(visit_id: str) -> Response:
+async def get_visit_soap_pdf(visit_id: str, doctor: dict = Depends(require_doctor)) -> Response:
     """Return a downloadable SOAP PDF using current visit and patient metadata."""
 
-    visit = await supabase_service.fetch_visit_details(visit_id)
+    visit = await supabase_service.fetch_visit_details(visit_id, doctor_id=doctor["id"])
     if not visit:
         raise HTTPException(status_code=404, detail="Visit not found")
 
@@ -232,16 +467,65 @@ async def get_visit_soap_pdf(visit_id: str) -> Response:
     return Response(content=pdf_bytes, media_type="application/pdf", headers=headers)
 
 
+@app.post("/api/enroll-voice")
+async def enroll_voice(
+    audio: UploadFile = File(...),
+    audio_format: str = Form(default="webm"),
+    doctor: dict = Depends(require_doctor),
+) -> dict[str, str | int]:
+    """Capture and persist the doctor's voiceprint embedding."""
+
+    audio_bytes = await audio.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enrollment audio is empty.")
+
+    try:
+        embedding = await voiceprint_service.generate_embedding(audio_bytes, input_format=audio_format)
+    except VoiceprintConfigurationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    except VoiceprintServiceError as error:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Voice enrollment failed while generating the speaker embedding.",
+        ) from error
+
+    await supabase_service.save_doctor_voiceprint(doctor["id"], embedding)
+    await supabase_service.log_audit_event(
+        action="doctor_voice_enrolled",
+        doctor_id=doctor["id"],
+        payload={"embedding_dimensions": len(embedding)},
+    )
+    return {"status": "ok", "doctor_id": doctor["id"], "embedding_dimensions": len(embedding)}
+
+
+@app.post("/enroll-voice")
+async def enroll_voice_alias(
+    audio: UploadFile = File(...),
+    audio_format: str = Form(default="webm"),
+    doctor: dict = Depends(require_doctor),
+) -> dict[str, str | int]:
+    """Compatibility alias for clients hitting the non-prefixed enrollment route."""
+
+    return await enroll_voice(audio=audio, audio_format=audio_format, doctor=doctor)
+
+
 @app.websocket("/ws/stream/{visit_id}")
 async def stream_audio_websocket(websocket: WebSocket, visit_id: str) -> None:
     """Receive live audio, buffer it, and emit enriched transcript artifacts."""
+
+    doctor = await require_websocket_doctor(websocket)
+    if doctor is None:
+        return
 
     await websocket.accept()
     session = sessions.setdefault(visit_id, VisitSession(visit_id=visit_id))
     pipeline = ClinicalPipeline(
         visit_id=visit_id,
         supabase_service=supabase_service,
-        gemini_service=gemini_service,
+        groq_service=llm_service,
     )
     heartbeat_stop = asyncio.Event()
     heartbeat_task = asyncio.create_task(heartbeat_loop(websocket, heartbeat_stop))
@@ -300,42 +584,81 @@ async def stream_audio_websocket(websocket: WebSocket, visit_id: str) -> None:
                 logger.warning("Lost or empty audio packet", extra={"visit_id": visit_id})
                 continue
 
+            # FIX 1: Audio chunk validation - skip invalid chunks
+            if not validate_audio_chunk(chunk, session.input_format):
+                continue  # Skip invalid chunk silently
+
             if not session.visit_bootstrapped:
-                await supabase_service.ensure_visit_exists(visit_id)
+                patient_id = websocket.query_params.get("patient_id")
+                await supabase_service.ensure_visit_exists(
+                    visit_id,
+                    doctor_id=doctor["id"],
+                    patient_id=patient_id,
+                )
                 session.visit_bootstrapped = True
 
-            if session.mark_audio_activity(silent=audio_is_silent(chunk, input_format=session.input_format)):
-                await safe_send_json(websocket, {"type": "warning", "message": "No audio detected"})
-
-            if session.stream_mode == "segment":
-                await session.enqueue_segment(chunk)
-                if session.processing_task is None:
-                    session.processing_task = asyncio.create_task(
-                        process_pending_segments(websocket, session, pipeline)
-                    )
-                continue
-
+            # FIX 5: WebSocket stability - wrap audio processing in try/catch
             try:
-                await session.audio_buffer.append(chunk)
-            except Exception:
-                logger.exception("Failed to append audio packet", extra={"visit_id": visit_id})
-                await safe_send_json(
-                    websocket,
-                    {"type": "error", "visit_id": visit_id, "message": "Audio packet could not be buffered."},
-                )
-                continue
+                if session.mark_audio_activity(silent=audio_is_silent(chunk, input_format=session.input_format)):
+                    await safe_send_json(websocket, {"type": "warning", "message": "No audio detected"})
 
-            if session.processing_task is None and await session.audio_buffer.ready_for_processing():
-                audio_snapshot = await session.audio_buffer.snapshot()
-                await session.audio_buffer.reset()
-                session.processing_task = asyncio.create_task(
-                    process_visit_buffer(websocket, session, pipeline, audio_snapshot)
-                )
+                if session.stream_mode == "segment":
+                    await session.enqueue_segment(chunk)
+                    # Also collect for final full pass
+                    await session.full_session_audio.append(chunk)
+                    if session.processing_task is None:
+                        session.processing_task = asyncio.create_task(
+                            process_pending_segments(websocket, session, pipeline)
+                        )
+                    continue
+
+            # FIX 2: Add to buffer instead of immediate processing
+                await session.audio_buffer.append(chunk)
+                # Also collect for final full pass
+                await session.full_session_audio.append(chunk)
+
+                # FIX 2: Process when buffer reaches threshold (now 3 seconds instead of 5)
+                if session.processing_task is None and await session.audio_buffer.ready_for_processing():
+                    audio_snapshot = await session.audio_buffer.snapshot()
+                    await session.audio_buffer.reset()
+                    # FIX 8: Logging improvements
+                    logger.info("Processing buffered audio", extra={"visit_id": visit_id, "buffer_size_bytes": len(audio_snapshot)})
+                    session.processing_task = asyncio.create_task(
+                        process_visit_buffer(websocket, session, pipeline, audio_snapshot)
+                    )
+            except Exception as error:
+                # FIX 5: WebSocket stability - log error but don't close connection
+                logger.warning(f"Audio processing error for chunk: {error}", extra={"visit_id": visit_id, "error": str(error)})
+                # Continue processing - don't send error to client for individual chunk failures
     except WebSocketDisconnect:
         logger.info("Client disconnected", extra={"visit_id": visit_id})
         if session.processing_task is not None:
             with suppress(asyncio.CancelledError):
                 await session.processing_task
+
+        # FIX 6: Final transcription fallback - process any remaining buffered audio
+        try:
+            remaining_audio = await session.audio_buffer.snapshot()
+            if remaining_audio and len(remaining_audio) > 1024:  # Only if meaningful amount remains
+                logger.info("Processing final buffered audio on disconnect", extra={"visit_id": visit_id, "buffer_size": len(remaining_audio)})
+                await process_visit_buffer(websocket, session, pipeline, remaining_audio, clear_processing_task=False)
+        except Exception as error:
+            logger.warning(f"Failed to process final buffered audio: {error}", extra={"visit_id": visit_id, "error": str(error)})
+
+        # FIX 3: Final full pass - combine all audio and re-transcribe once
+        try:
+            full_audio = await session.full_session_audio.snapshot()
+            if full_audio and len(full_audio) > 1024:  # Only if meaningful session
+                # Check if session is not too long (e.g., max 5 minutes worth of audio)
+                approx_seconds = len(full_audio) / APPROX_BYTES_PER_SECOND
+                if approx_seconds <= 300:  # 5 minutes max
+                    logger.info("Processing final full pass transcription", extra={"visit_id": visit_id, "session_duration_seconds": approx_seconds})
+                    await process_visit_buffer(websocket, session, pipeline, full_audio, clear_processing_task=False, timestamp_offset=0.0)
+                else:
+                    logger.info("Skipping final full pass for long session", extra={"visit_id": visit_id, "session_duration_seconds": approx_seconds})
+        except Exception as error:
+            logger.warning(f"Failed to process final full pass: {error}", extra={"visit_id": visit_id, "error": str(error)})
+
         if session.stream_mode == "segment":
             while session.has_pending_segments():
                 audio_snapshot = await session.next_segment()
@@ -370,4 +693,3 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
-

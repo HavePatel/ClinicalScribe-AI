@@ -15,6 +15,8 @@ from utils.logger import get_logger
 logger = get_logger("clinical_scribe.audio")
 
 AUDIO_SEGMENT_SECONDS = int(os.getenv("AUDIO_SEGMENT_SECONDS", "5"))
+# Improved buffering: combine 2-3 chunks (6 seconds) for better reliability
+AUDIO_BUFFER_SECONDS = int(os.getenv("AUDIO_BUFFER_SECONDS", "6"))
 SILENCE_WARNING_SECONDS = int(os.getenv("SILENCE_WARNING_SECONDS", "10"))
 MEMORY_SPILL_THRESHOLD_BYTES = int(
     os.getenv("MEMORY_SPILL_THRESHOLD_BYTES", str(25 * 1024 * 1024))
@@ -59,7 +61,7 @@ class AudioBuffer:
     async def ready_for_processing(self) -> bool:
         size = await self.size()
         approx_seconds = max(size / APPROX_BYTES_PER_SECOND, 0)
-        return approx_seconds >= AUDIO_SEGMENT_SECONDS
+        return approx_seconds >= AUDIO_BUFFER_SECONDS
 
     async def reset(self) -> None:
         async with self.lock:
@@ -98,10 +100,14 @@ def ensure_wav_file(audio_bytes: bytes, input_format: str = INPUT_AUDIO_FORMAT) 
     normalized_format = input_format.lower()
     if normalized_format == "wav":
         wav_path = persist_audio_bytes(audio_bytes, suffix=".wav")
-        audio = AudioSegment.from_file(wav_path, format="wav")
-        audio = audio.set_frame_rate(16000).set_channels(1)
-        audio.export(wav_path, format="wav")
-        return wav_path
+        try:
+            audio = AudioSegment.from_file(wav_path, format="wav")
+            audio = audio.set_frame_rate(16000).set_channels(1)
+            audio.export(wav_path, format="wav")
+            return wav_path
+        except Exception as e:
+            logger.error(f"Failed to process WAV file: {e}", extra={"error": str(e)})
+            raise
 
     source_path = persist_audio_bytes(audio_bytes, suffix=f".{normalized_format}")
     wav_path = persist_audio_bytes(b"", suffix=".wav")
@@ -110,17 +116,43 @@ def ensure_wav_file(audio_bytes: bytes, input_format: str = INPUT_AUDIO_FORMAT) 
         audio = audio.set_frame_rate(16000).set_channels(1)
         audio.export(wav_path, format="wav")
         return wav_path
+    except Exception as e:
+        logger.error(f"Failed to convert {normalized_format} to WAV: {e}", extra={"error": str(e), "format": normalized_format})
+        raise
     finally:
         with suppress(FileNotFoundError):
             source_path.unlink()
 
 
 def audio_is_silent(audio_bytes: bytes, input_format: str = INPUT_AUDIO_FORMAT) -> bool:
+    # FIX 1: Audio chunk validation - wrap decoding in try/catch
     try:
         audio = AudioSegment.from_file(io.BytesIO(audio_bytes), format=input_format)
         return audio.rms <= SILENCE_RMS_THRESHOLD
-    except Exception:
-        logger.exception("Failed to determine if audio is silent.")
+    except Exception as e:
+        logger.warning(f"Failed to determine if audio is silent: {e}", extra={"error": str(e)})
+        # If we can't parse the audio, assume it's not silent to avoid dropping potentially valid chunks
+        return False
+
+
+def validate_audio_chunk(chunk: bytes, input_format: str = INPUT_AUDIO_FORMAT) -> bool:
+    """Validate audio chunk before processing. Returns True if chunk is valid for processing."""
+    # Check minimum chunk size (skip chunks smaller than 1KB)
+    MIN_CHUNK_SIZE = 1024
+    if len(chunk) < MIN_CHUNK_SIZE:
+        logger.warning(f"Skipping audio chunk too small: {len(chunk)} bytes", extra={"chunk_size": len(chunk)})
+        return False
+
+    # Try to decode chunk to validate it's not corrupted
+    try:
+        audio = AudioSegment.from_file(io.BytesIO(chunk), format=input_format)
+        # Check if audio has reasonable duration (> 0.1 seconds)
+        if len(audio) < 100:  # 100ms minimum
+            logger.warning(f"Skipping audio chunk with invalid duration: {len(audio)}ms", extra={"duration_ms": len(audio)})
+            return False
+        return True
+    except Exception as e:
+        logger.warning(f"Skipping corrupted audio chunk: {e}", extra={"error": str(e), "chunk_size": len(chunk)})
         return False
 
 
@@ -135,16 +167,20 @@ def build_contextual_segment(
     if not previous_segment or context_seconds <= 0:
         return current_segment, 0.0
 
-    previous_audio = AudioSegment.from_file(io.BytesIO(previous_segment), format=input_format)
-    current_audio = AudioSegment.from_file(io.BytesIO(current_segment), format=input_format)
-    context_ms = min(int(context_seconds * 1000), len(previous_audio))
-    if context_ms <= 0:
-        return current_segment, 0.0
+    try:
+        previous_audio = AudioSegment.from_file(io.BytesIO(previous_segment), format=input_format)
+        current_audio = AudioSegment.from_file(io.BytesIO(current_segment), format=input_format)
+        context_ms = min(int(context_seconds * 1000), len(previous_audio))
+        if context_ms <= 0:
+            return current_segment, 0.0
 
-    combined = previous_audio[-context_ms:] + current_audio
-    buffer = io.BytesIO()
-    combined.export(buffer, format=input_format)
-    return buffer.getvalue(), context_ms / 1000.0
+        combined = previous_audio[-context_ms:] + current_audio
+        buffer = io.BytesIO()
+        combined.export(buffer, format=input_format)
+        return buffer.getvalue(), context_ms / 1000.0
+    except Exception as e:
+        logger.warning(f"Failed to build contextual segment: {e}, using current segment only", extra={"error": str(e)})
+        return current_segment, 0.0
 
 
 def save_recovery_audio(
@@ -175,6 +211,8 @@ class VisitSession:
     processing_task: asyncio.Task | None = None
     input_format: str = INPUT_AUDIO_FORMAT
     stream_mode: str = "buffered"
+    # New: Collect all audio for final full pass transcription
+    full_session_audio: AudioBuffer = field(default_factory=AudioBuffer)
 
     def touch(self) -> None:
         self.last_client_seen = time.monotonic()

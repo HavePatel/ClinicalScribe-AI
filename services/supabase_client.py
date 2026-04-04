@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from uuid import UUID
@@ -14,14 +15,23 @@ from supabase import Client, create_client
 
 from models.schemas import SoapNote, StreamResponse
 from pipeline.audio_handler import ensure_wav_file
+from services.voiceprint_service import VoiceprintService
 from utils.logger import get_logger
 
 
 logger = get_logger("clinical_scribe.supabase")
 DOCTOR_MATCH_THRESHOLD = float(os.getenv("DOCTOR_MATCH_THRESHOLD", "0.72"))
 MIN_DOCTOR_SAMPLE_SECONDS = float(os.getenv("MIN_DOCTOR_SAMPLE_SECONDS", "2.5"))
+VISIT_STATUS_ACTIVE = os.getenv("VISIT_STATUS_ACTIVE", "active")
 VISIT_STATUS_AWAITING_REVIEW = os.getenv("VISIT_STATUS_AWAITING_REVIEW", "awaiting_review")
+VISIT_STATUS_APPROVED = os.getenv("VISIT_STATUS_APPROVED", "approved")
 VISIT_STATUS_ERROR = os.getenv("VISIT_STATUS_ERROR", "error")
+PATIENT_SELECT_WITH_OPTIONAL_COLUMNS = (
+    "id,name,date_of_birth,age,gender,blood_type,phone,allergies,history,created_at,primary_doctor_id"
+)
+PATIENT_SELECT_BASE_COLUMNS = "id,name,date_of_birth,allergies,history,created_at,primary_doctor_id"
+DOCTOR_SELECT_WITH_OPTIONAL_COLUMNS = "id,name,email,hospital_name,medical_specialty,voiceprint,updated_at"
+DOCTOR_SELECT_BASE_COLUMNS = "id,name,email,voiceprint,updated_at"
 
 
 class SupabaseService:
@@ -37,6 +47,127 @@ class SupabaseService:
             self.client = create_client(self.url, self.key)
         else:
             logger.warning("Supabase not configured; persistence calls will be no-ops.")
+        self.voiceprint_service = VoiceprintService()
+
+    async def verify_doctor_token(self, token: str) -> dict[str, Any]:
+        """Validate a Supabase access token and return the authenticated doctor context."""
+
+        if self.client is None:
+            raise RuntimeError("Supabase is not configured.")
+        if not token:
+            raise ValueError("Missing bearer token.")
+
+        response = self.client.auth.get_user(token)
+        user = getattr(response, "user", None)
+        if user is None:
+            raise ValueError("Invalid Supabase token.")
+
+        doctor_id = _auth_attr(user, "id")
+        if not doctor_id or not _is_uuid_like(doctor_id):
+            raise ValueError("Authenticated user is missing a valid doctor id.")
+
+        return {
+            "id": doctor_id,
+            "email": _auth_attr(user, "email"),
+            "user_metadata": _auth_attr(user, "user_metadata") or {},
+        }
+
+    async def ensure_doctor_record(
+        self,
+        doctor_id: str,
+        email: str | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Create or update the doctor row so downstream visit ownership is stable."""
+
+        if self.client is None or not _is_uuid_like(doctor_id):
+            return
+
+        row: dict[str, Any] = {"id": doctor_id, "updated_at": datetime.now(timezone.utc).isoformat()}
+        if email:
+            row["email"] = email
+        if name:
+            row["name"] = name
+
+        try:
+            self.client.table("doctors").upsert(row).execute()
+        except Exception as error:
+            if _is_missing_column_error(error, "doctors"):
+                fallback_row: dict[str, Any] = {
+                    "id": doctor_id,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+                if name:
+                    fallback_row["name"] = name
+                self.client.table("doctors").upsert(fallback_row).execute()
+                return
+            logger.exception("Doctor upsert failed", extra={"doctor_id": doctor_id})
+
+    async def save_doctor_voiceprint(self, doctor_id: str, voiceprint: list[float]) -> None:
+        """Persist the enrolled doctor embedding to the doctors table."""
+
+        if self.client is None or not _is_uuid_like(doctor_id):
+            return
+
+        self.client.table("doctors").update(
+            {
+                "voiceprint": voiceprint,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("id", doctor_id).execute()
+
+    async def fetch_doctor_profile(self, doctor_id: str) -> dict[str, Any]:
+        """Return the doctor's persisted profile for dashboard display."""
+
+        if self.client is None or not _is_uuid_like(doctor_id):
+            return {}
+
+        query = self.client.table("doctors").select(DOCTOR_SELECT_WITH_OPTIONAL_COLUMNS).eq("id", doctor_id).limit(1)
+        response = await self._execute_with_missing_column_fallback(
+            query,
+            table_name="doctors",
+            fallback_factory=lambda: self.client.table("doctors")
+            .select(DOCTOR_SELECT_BASE_COLUMNS)
+            .eq("id", doctor_id)
+            .limit(1),
+        )
+        rows = response.data or []
+        return rows[0] if rows else {}
+
+    async def update_doctor_profile(
+        self,
+        doctor_id: str,
+        *,
+        name: str | None = None,
+        email: str | None = None,
+        hospital_name: str | None = None,
+        medical_specialty: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist mutable doctor profile fields used by settings/profile pages."""
+
+        if self.client is None or not _is_uuid_like(doctor_id):
+            return {}
+
+        payload: dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
+        if name is not None:
+            payload["name"] = name
+        if email is not None:
+            payload["email"] = email
+        if hospital_name is not None:
+            payload["hospital_name"] = hospital_name
+        if medical_specialty is not None:
+            payload["medical_specialty"] = medical_specialty
+
+        try:
+            self.client.table("doctors").upsert({"id": doctor_id, **payload}).execute()
+        except Exception as error:
+            if not _is_missing_column_error(error, "doctors"):
+                raise
+            fallback_payload = dict(payload)
+            fallback_payload.pop("hospital_name", None)
+            fallback_payload.pop("medical_specialty", None)
+            self.client.table("doctors").upsert({"id": doctor_id, **fallback_payload}).execute()
+        return await self.fetch_doctor_profile(doctor_id)
 
     async def score_doctor_voice_match(
         self,
@@ -57,15 +188,10 @@ class SupabaseService:
         if doctor_voiceprint is None:
             return None
 
-        try:
-            from resemblyzer import VoiceEncoder, preprocess_wav
-            import soundfile as sf
-        except Exception:
-            logger.exception("Resemblyzer is unavailable.")
-            return None
-
         wav_path = ensure_wav_file(audio_bytes, input_format=input_format)
         try:
+            import soundfile as sf
+
             audio, sample_rate = sf.read(str(wav_path))
             start_index = max(int(segment_start * sample_rate), 0)
             end_index = max(int(segment_end * sample_rate), start_index + 1)
@@ -80,8 +206,16 @@ class SupabaseService:
                 )
                 return None
 
-            encoder = VoiceEncoder()
-            segment_embedding = encoder.embed_utterance(preprocess_wav(segment_audio, source_sr=sample_rate))
+            segment_wav_bytes = _encode_wav_bytes(segment_audio, sample_rate)
+            segment_wav_path = ensure_wav_file(segment_wav_bytes, input_format="wav")
+            try:
+                segment_embedding = np.asarray(
+                    await self.voiceprint_service.generate_embedding_from_wav(str(segment_wav_path)),
+                    dtype=np.float32,
+                )
+            finally:
+                segment_wav_path.unlink(missing_ok=True)
+
             score = _cosine_similarity(segment_embedding, doctor_voiceprint)
             logger.info(
                 "Computed doctor voice match score.",
@@ -100,35 +234,63 @@ class SupabaseService:
         finally:
             wav_path.unlink(missing_ok=True)
 
-    async def ensure_visit_exists(self, visit_id: str) -> bool:
-        """Create a minimal visit row when a UUID visit has not been bootstrapped yet."""
+    async def ensure_visit_exists(
+        self,
+        visit_id: str,
+        doctor_id: str | None = None,
+        patient_id: str | None = None,
+    ) -> bool:
+        """Create a minimal visit row and bind it to the authenticated doctor when needed."""
 
         if self.client is None:
             return False
         if not _is_uuid_like(visit_id):
             logger.warning("Skipping visit bootstrap for non-UUID visit_id.", extra={"visit_id": visit_id})
             return False
+        if doctor_id and not _is_uuid_like(doctor_id):
+            logger.warning("Skipping visit bootstrap for invalid doctor_id.", extra={"doctor_id": doctor_id})
+            return False
+        if patient_id and not _is_uuid_like(patient_id):
+            patient_id = None
 
         try:
             response = (
                 self.client.table("visits")
-                .select("id")
+                .select("id,doctor_id,patient_id")
                 .eq("id", visit_id)
                 .limit(1)
                 .execute()
             )
             rows = response.data or []
             if rows:
+                existing = rows[0]
+                existing_doctor_id = existing.get("doctor_id")
+                updates: dict[str, Any] = {}
+
+                if doctor_id and existing_doctor_id and existing_doctor_id != doctor_id:
+                    raise PermissionError("Visit belongs to a different doctor.")
+                if doctor_id and not existing_doctor_id:
+                    updates["doctor_id"] = doctor_id
+                if patient_id and not existing.get("patient_id"):
+                    updates["patient_id"] = patient_id
+                if updates:
+                    updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    self.client.table("visits").update(updates).eq("id", visit_id).execute()
                 return False
 
             self.client.table("visits").insert(
                 {
                     "id": visit_id,
-                    "transcript": "[]",
+                    "doctor_id": doctor_id,
+                    "patient_id": patient_id,
+                    "status": VISIT_STATUS_ACTIVE,
+                    "transcript": [],
                 }
             ).execute()
             logger.info("Bootstrapped visit row.", extra={"visit_id": visit_id})
             return True
+        except PermissionError:
+            raise
         except Exception:
             logger.exception("Visit bootstrap failed", extra={"visit_id": visit_id})
             return False
@@ -183,7 +345,7 @@ class SupabaseService:
             logger.exception("Visit upsert failed", extra={"visit_id": visit_id})
 
     async def append_transcript_history(self, visit_id: str, payloads: list[StreamResponse]) -> None:
-        """Append chunk payloads to the visit-level transcript JSON history string."""
+        """Append chunk payloads to the visit-level transcript JSON history."""
 
         if self.client is None or not payloads:
             return
@@ -191,30 +353,41 @@ class SupabaseService:
             logger.warning("Skipping transcript history update for non-UUID visit_id.", extra={"visit_id": visit_id})
             return
 
+        transcript_payload = [
+            {
+                "visit_id": payload.visit_id,
+                "speaker": payload.speaker,
+                "text": payload.text,
+                "entities": [entity.model_dump() for entity in payload.entities],
+                "confidence": payload.confidence,
+                "is_final": payload.is_final,
+            }
+            for payload in payloads
+        ]
+
         try:
-            response = (
-                self.client.table("visits")
-                .select("transcript")
-                .eq("id", visit_id)
-                .limit(1)
-                .execute()
+            self.client.rpc(
+                "append_visit_transcript",
+                {
+                    "p_visit_id": visit_id,
+                    "p_payload": transcript_payload,
+                },
+            ).execute()
+            return
+        except Exception:
+            logger.warning(
+                "JSONB append RPC unavailable; falling back to read-modify-write.",
+                extra={"visit_id": visit_id},
             )
+
+        try:
+            response = self.client.table("visits").select("transcript").eq("id", visit_id).limit(1).execute()
             rows = response.data or []
             current_history = _parse_transcript_history(rows[0].get("transcript") if rows else None)
-            current_history.extend(
-                {
-                    "visit_id": payload.visit_id,
-                    "speaker": payload.speaker,
-                    "text": payload.text,
-                    "entities": [entity.model_dump() for entity in payload.entities],
-                    "confidence": payload.confidence,
-                    "is_final": payload.is_final,
-                }
-                for payload in payloads
-            )
+            current_history.extend(transcript_payload)
             self.client.table("visits").update(
                 {
-                    "transcript": json.dumps(current_history, ensure_ascii=True),
+                    "transcript": current_history,
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 }
             ).eq("id", visit_id).execute()
@@ -300,7 +473,7 @@ class SupabaseService:
         rows = response.data or []
         return rows[0] if rows else {}
 
-    async def fetch_patient(self, patient_id: str) -> dict[str, Any]:
+    async def fetch_patient(self, patient_id: str, doctor_id: str | None = None) -> dict[str, Any]:
         """Fetch patient metadata for the frontend header and risk cards."""
 
         if self.client is None:
@@ -309,17 +482,145 @@ class SupabaseService:
             logger.warning("Cannot fetch patient for non-UUID patient_id.", extra={"patient_id": patient_id})
             return {}
 
-        response = (
-            self.client.table("patients")
-            .select("id,name,date_of_birth,allergies,history,created_at,primary_doctor_id")
-            .eq("id", patient_id)
-            .limit(1)
-            .execute()
+        query = self.client.table("patients").select(PATIENT_SELECT_WITH_OPTIONAL_COLUMNS).eq("id", patient_id)
+        if doctor_id and _is_uuid_like(doctor_id):
+            query = query.eq("primary_doctor_id", doctor_id)
+        query = query.limit(1)
+        response = await self._execute_with_missing_column_fallback(
+            query,
+            table_name="patients",
+            fallback_factory=lambda: _build_patient_fallback_query(
+                self.client,
+                patient_id=patient_id,
+                doctor_id=doctor_id,
+            ),
         )
         rows = response.data or []
         return rows[0] if rows else {}
 
-    async def fetch_visit_details(self, visit_id: str) -> dict[str, Any]:
+    async def list_patients_for_doctor(self, doctor_id: str) -> list[dict[str, Any]]:
+        """Return the current doctor's patients ordered by recency."""
+
+        if self.client is None or not _is_uuid_like(doctor_id):
+            return []
+
+        query = (
+            self.client.table("patients")
+            .select(PATIENT_SELECT_WITH_OPTIONAL_COLUMNS)
+            .eq("primary_doctor_id", doctor_id)
+            .order("created_at", desc=True)
+        )
+        response = await self._execute_with_missing_column_fallback(
+            query,
+            table_name="patients",
+            fallback_factory=lambda: self.client.table("patients")
+            .select(PATIENT_SELECT_BASE_COLUMNS)
+            .eq("primary_doctor_id", doctor_id)
+            .order("created_at", desc=True),
+        )
+        return response.data or []
+
+    async def create_patient_for_doctor(
+        self,
+        doctor_id: str,
+        *,
+        name: str,
+        age: int | None = None,
+        gender: str | None = None,
+        blood_type: str | None = None,
+        phone: str | None = None,
+        date_of_birth: str | None = None,
+        allergies: list[str] | None = None,
+        history: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a patient row owned by the authenticated doctor."""
+
+        if self.client is None or not _is_uuid_like(doctor_id):
+            return {}
+
+        payload: dict[str, Any] = {
+            "name": name,
+            "primary_doctor_id": doctor_id,
+            "allergies": allergies or [],
+            "history": history or "",
+        }
+        if age is not None:
+            payload["age"] = age
+        if gender:
+            payload["gender"] = gender
+        if blood_type:
+            payload["blood_type"] = blood_type
+        if phone:
+            payload["phone"] = phone
+        if date_of_birth:
+            payload["date_of_birth"] = date_of_birth
+
+        try:
+            response = self.client.table("patients").insert(payload).execute()
+        except Exception as error:
+            if not _is_missing_column_error(error, "patients"):
+                raise
+            fallback_payload = dict(payload)
+            fallback_payload.pop("age", None)
+            fallback_payload.pop("gender", None)
+            fallback_payload.pop("blood_type", None)
+            fallback_payload.pop("phone", None)
+            response = self.client.table("patients").insert(fallback_payload).execute()
+        rows = response.data or []
+        return rows[0] if rows else {}
+
+    async def list_visits_for_patient(self, patient_id: str, doctor_id: str) -> list[dict[str, Any]]:
+        """Return visits for a patient scoped to the authenticated doctor."""
+
+        if self.client is None or not _is_uuid_like(patient_id) or not _is_uuid_like(doctor_id):
+            return []
+
+        response = (
+            self.client.table("visits")
+            .select("id,patient_id,doctor_id,soap_json,billing_codes,status,created_at")
+            .eq("patient_id", patient_id)
+            .eq("doctor_id", doctor_id)
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return response.data or []
+
+    async def search_patients_for_doctor(self, doctor_id: str, query: str) -> list[dict[str, Any]]:
+        """Search the patient's roster by fuzzy name or identifier prefix."""
+
+        if self.client is None or not _is_uuid_like(doctor_id):
+            return []
+
+        normalized_query = query.strip()
+        if not normalized_query:
+            return await self.list_patients_for_doctor(doctor_id)
+
+        patients = await self.list_patients_for_doctor(doctor_id)
+        lowered_query = normalized_query.lower()
+        return [
+            patient
+            for patient in patients
+            if lowered_query in str(patient.get("name") or "").lower()
+            or lowered_query in str(patient.get("id") or "").lower()
+        ]
+
+    async def _execute_with_missing_column_fallback(
+        self,
+        query: Any,
+        *,
+        table_name: str,
+        fallback_factory: Any,
+    ) -> Any:
+        """Execute a Supabase query and retry with a reduced projection if optional columns are absent."""
+
+        try:
+            return query.execute()
+        except Exception as error:
+            if not _is_missing_column_error(error, table_name):
+                raise
+            return fallback_factory().execute()
+
+    async def fetch_visit_details(self, visit_id: str, doctor_id: str | None = None) -> dict[str, Any]:
         """Fetch one visit with parsed transcript history for the frontend visit view."""
 
         if self.client is None:
@@ -328,13 +629,12 @@ class SupabaseService:
             logger.warning("Cannot fetch visit details for non-UUID visit_id.", extra={"visit_id": visit_id})
             return {}
 
-        response = (
-            self.client.table("visits")
-            .select("id,patient_id,doctor_id,transcript,soap_json,billing_codes,status,created_at")
-            .eq("id", visit_id)
-            .limit(1)
-            .execute()
-        )
+        query = self.client.table("visits").select(
+            "id,patient_id,doctor_id,transcript,soap_json,billing_codes,status,created_at"
+        ).eq("id", visit_id)
+        if doctor_id and _is_uuid_like(doctor_id):
+            query = query.eq("doctor_id", doctor_id)
+        response = query.limit(1).execute()
         rows = response.data or []
         if not rows:
             return {}
@@ -342,7 +642,11 @@ class SupabaseService:
         visit = rows[0]
         transcript_history = _parse_transcript_history(visit.get("transcript"))
         doctor_name = await self._fetch_doctor_name(visit.get("doctor_id"))
-        patient = await self.fetch_patient(visit.get("patient_id")) if visit.get("patient_id") else {}
+        patient = (
+            await self.fetch_patient(visit.get("patient_id"), doctor_id=doctor_id)
+            if visit.get("patient_id")
+            else {}
+        )
         return {
             **visit,
             "transcript_history": transcript_history,
@@ -351,7 +655,7 @@ class SupabaseService:
         }
 
     async def mark_visit_finalizing(self, visit_id: str) -> None:
-        """Record the finish-time transition before SOAP generation begins."""
+        """Record the handoff from live capture to AI review."""
 
         if self.client is None:
             return
@@ -360,6 +664,7 @@ class SupabaseService:
             return
         self.client.table("visits").update(
             {
+                "status": VISIT_STATUS_AWAITING_REVIEW,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
         ).eq("id", visit_id).execute()
@@ -370,7 +675,7 @@ class SupabaseService:
         soap_note: SoapNote,
         billing_codes: list[dict[str, str]] | None = None,
     ) -> None:
-        """Persist the validated SOAP and billing artifact to the visit row."""
+        """Persist the validated SOAP and mark the visit as finalized."""
 
         if self.client is None:
             return
@@ -379,7 +684,7 @@ class SupabaseService:
             return
         self.client.table("visits").update(
             {
-                "status": VISIT_STATUS_AWAITING_REVIEW,
+                "status": VISIT_STATUS_APPROVED,
                 "soap_json": soap_note.model_dump(),
                 "billing_codes": billing_codes or [],
                 "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -482,6 +787,33 @@ def _parse_voiceprint(raw_voiceprint: Any) -> np.ndarray | None:
     return None
 
 
+def _encode_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
+    """Serialize a NumPy waveform into in-memory WAV bytes."""
+
+    import soundfile as sf
+
+    buffer = io.BytesIO()
+    sf.write(buffer, audio, sample_rate, format="WAV")
+    return buffer.getvalue()
+
+
+def _build_patient_fallback_query(client: Client, patient_id: str, doctor_id: str | None):
+    """Build the reduced patient projection used before optional columns exist."""
+
+    query = client.table("patients").select(PATIENT_SELECT_BASE_COLUMNS).eq("id", patient_id)
+    if doctor_id and _is_uuid_like(doctor_id):
+        query = query.eq("primary_doctor_id", doctor_id)
+    return query.limit(1)
+
+
+def _auth_attr(user: Any, key: str) -> Any:
+    """Read attributes from Supabase auth user objects or dict-like payloads."""
+
+    if isinstance(user, dict):
+        return user.get(key)
+    return getattr(user, key, None)
+
+
 def _cosine_similarity(left: np.ndarray, right: np.ndarray) -> float:
     """Compute cosine similarity for speaker embeddings."""
 
@@ -506,7 +838,20 @@ def _parse_transcript_history(raw_value: Any) -> list[dict[str, Any]]:
                 return [item for item in loaded if isinstance(item, dict)]
         except Exception:
             return []
-    return []
+    return [] 
+
+
+def _is_missing_column_error(error: Exception, table_name: str) -> bool:
+    """Detect optional-column schema mismatches from PostgREST and Postgres."""
+
+    message = str(error).lower()
+    return (
+        f"column {table_name}." in message
+        or f"column of '{table_name}'" in message
+        or "schema cache" in message
+        or "does not exist" in message
+        or "pgrst204" in message
+    )
 
 
 def _is_uuid_like(value: str) -> bool:

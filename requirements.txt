@@ -1,6 +1,7 @@
 fastapi
 uvicorn[standard]
 python-dotenv
+python-multipart
 pydantic
 tenacity
 groq
@@ -12,5 +13,4 @@ numpy
 soundfile
 resemblyzer
 supabase
-google-generativeai
 fpdf2

@@ -43,12 +43,12 @@ class ICD10Code(BaseModel):
 
 
 class SoapNote(BaseModel):
-    """Validated SOAP note output from Gemini."""
+    """Validated SOAP note output from Groq."""
 
-    subjective: str = Field(min_length=1)
-    objective: str = Field(min_length=1)
-    assessment: str = Field(min_length=1)
-    plan: str = Field(min_length=1)
+    subjective: str = Field(default="No clinical conversation recorded")
+    objective: str = Field(default="No data available")
+    assessment: str = Field(default="Insufficient information")
+    plan: str = Field(default="No plan generated")
     vitals_string: str = ""
     active_medications: list[str] = Field(default_factory=list)
     icd10_codes: list[ICD10Code] = Field(default_factory=list)

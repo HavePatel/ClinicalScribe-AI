@@ -14,7 +14,7 @@ from models.schemas import EntityType, FinishSignal, MedicalEntity, StreamRespon
 from pipeline.audio_handler import save_recovery_audio
 from pipeline.diarizer import PyannoteDiarizer, SpeakerSegment
 from pipeline.transcriber import GroqTranscriber, TranscriptSegment
-from services.gemini_service import GeminiService
+from services.groq_service import GroqService
 from services.supabase_client import SupabaseService
 from utils.logger import get_logger
 
@@ -74,13 +74,13 @@ class ClinicalPipeline:
         self,
         visit_id: str,
         supabase_service: SupabaseService,
-        gemini_service: GeminiService,
+        groq_service: GroqService,
         transcriber: GroqTranscriber | None = None,
         diarizer: PyannoteDiarizer | None = None,
     ) -> None:
         self.visit_id = visit_id
         self.supabase_service = supabase_service
-        self.gemini_service = gemini_service
+        self.groq_service = groq_service
         self.transcriber = transcriber or GroqTranscriber()
         self.diarizer = diarizer or PyannoteDiarizer()
         self.doctor_match_threshold = float(os.getenv("DOCTOR_MATCH_THRESHOLD", "0.72"))
@@ -302,7 +302,7 @@ class ClinicalPipeline:
             raise ValueError("Cannot finalize visit without transcript rows.")
         visit_context = await self.supabase_service.fetch_visit_context(self.visit_id)
         try:
-            soap_note = await self.gemini_service.generate_soap_note(
+            soap_note = await self.groq_service.generate_soap_note(
                 visit_id=self.visit_id,
                 transcript_rows=transcript_rows,
                 visit_context=visit_context,
