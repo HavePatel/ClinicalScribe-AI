@@ -43,14 +43,23 @@ class PyannoteDiarizer:
     async def diarize(self, audio_bytes: bytes, input_format: str = "webm") -> list[SpeakerSegment]:
         if not self.enabled:
             return []
-        wav_path = ensure_wav_file(audio_bytes, input_format=input_format)
+        try:
+            wav_path = ensure_wav_file(audio_bytes, input_format=input_format)
+        except Exception as error:
+            logger.warning(
+                "Diarization input conversion failed; continuing without speaker labels.",
+                extra={"error": str(error), "input_format": input_format},
+            )
+            return []
         try:
             try:
                 diarization = await asyncio.to_thread(self._run_pipeline, wav_path)
             except Exception as error:
+                if "torchcodec" in str(error).lower():
+                    self.enabled = False
                 logger.warning(
                     "Diarization unavailable; continuing without speaker labels.",
-                    extra={"error": str(error)},
+                    extra={"error": str(error), "disabled": not self.enabled},
                 )
                 return []
             return diarization

@@ -16,7 +16,7 @@ logger = get_logger("clinical_scribe.audio")
 
 AUDIO_SEGMENT_SECONDS = int(os.getenv("AUDIO_SEGMENT_SECONDS", "5"))
 AUDIO_BUFFER_SECONDS = int(os.getenv("AUDIO_BUFFER_SECONDS", "6"))
-MIN_PROCESSING_SECONDS = float(os.getenv("MIN_PROCESSING_SECONDS", "5"))
+MIN_PROCESSING_SECONDS = float(os.getenv("MIN_PROCESSING_SECONDS", "6"))
 MIN_BUFFERED_CHUNKS = int(os.getenv("MIN_BUFFERED_CHUNKS", "2"))
 SILENCE_WARNING_SECONDS = int(os.getenv("SILENCE_WARNING_SECONDS", "10"))
 MEMORY_SPILL_THRESHOLD_BYTES = int(
@@ -239,6 +239,8 @@ class VisitSession:
     skipped_chunk_count: int = 0
     processed_audio_seconds: float = 0.0
     configured_chunk_ms: int = 0
+    last_detected_speaker: str = "Unknown"
+    last_detected_speaker_confidence: float = 0.0
 
     def touch(self) -> None:
         self.last_client_seen = time.monotonic()

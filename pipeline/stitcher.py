@@ -21,6 +21,7 @@ from utils.logger import get_logger
 
 logger = get_logger("clinical_scribe.stitcher")
 DIARIZATION_TIMEOUT_SECONDS = float(os.getenv("DIARIZATION_TIMEOUT_SECONDS", "8"))
+SPEAKER_MEMORY_CONFIDENCE_THRESHOLD = float(os.getenv("SPEAKER_MEMORY_CONFIDENCE_THRESHOLD", "0.55"))
 
 MEDICAL_PATTERNS: dict[EntityType, list[re.Pattern[str]]] = {
     EntityType.MEDICATION: [
@@ -83,10 +84,12 @@ class ClinicalPipeline:
         self.groq_service = groq_service
         self.transcriber = transcriber or GroqTranscriber()
         self.diarizer = diarizer or PyannoteDiarizer()
-        self.doctor_match_threshold = float(os.getenv("DOCTOR_MATCH_THRESHOLD", "0.72"))
+        self.doctor_match_threshold = float(os.getenv("DOCTOR_MATCH_THRESHOLD", "0.65"))
         self.speaker_role_cache: dict[str, Literal["Doctor", "Patient", "Unknown"]] = {}
         self.speaker_confidence_cache: dict[str, float] = {}
         self.doctor_speaker_label: str | None = None
+        self.last_detected_speaker: Literal["Doctor", "Patient", "Unknown"] = "Unknown"
+        self.last_detected_confidence: float = 0.0
 
     async def process_audio_segment(
         self,
@@ -138,7 +141,7 @@ class ClinicalPipeline:
         diarization_segments: list[SpeakerSegment]
         if isinstance(diarization_result, Exception):
             logger.warning(
-                "Diarization failed; falling back to Unknown speaker labels.",
+                "Diarization failed; falling back to generic speaker labels.",
                 extra={
                     "visit_id": self.visit_id,
                     "input_format": input_format,
@@ -188,7 +191,7 @@ class ClinicalPipeline:
         input_format: str = "webm",
         timestamp_offset: float = 0.0,
     ) -> list[StreamResponse]:
-        """Assign the best speaker to each STT segment using >50% temporal overlap."""
+        """Assign the best speaker to each STT segment using overlap, voiceprint, and session memory."""
 
         stitched: list[StreamResponse] = []
 
@@ -215,7 +218,7 @@ class ClinicalPipeline:
             if best_ratio <= 0.5:
                 best_speaker = "Unknown"
 
-            speaker_identity = "Unknown"
+            speaker_identity: Literal["Doctor", "Patient", "Unknown"] = "Unknown"
             confidence = min(max(best_ratio, 0.0), 0.49)
             if best_speaker != "Unknown":
                 speaker_identity = self.speaker_role_cache.get(best_speaker, "Unknown")
@@ -258,7 +261,7 @@ class ClinicalPipeline:
                         speaker_identity = "Unknown"
                         confidence = min(max(best_ratio, 0.0), 0.49)
                         logger.info(
-                            "Speaker remains Unknown.",
+                            "Speaker remains unknown.",
                             extra={
                                 "visit_id": self.visit_id,
                                 "speaker_label": best_speaker,
@@ -269,6 +272,13 @@ class ClinicalPipeline:
 
                     self.speaker_role_cache[best_speaker] = speaker_identity
                     self.speaker_confidence_cache[best_speaker] = confidence
+
+            if confidence < SPEAKER_MEMORY_CONFIDENCE_THRESHOLD and self.last_detected_confidence >= SPEAKER_MEMORY_CONFIDENCE_THRESHOLD:
+                speaker_identity = self.last_detected_speaker
+                confidence = max(confidence, min(self.last_detected_confidence, 0.85))
+            elif confidence >= SPEAKER_MEMORY_CONFIDENCE_THRESHOLD:
+                self.last_detected_speaker = speaker_identity
+                self.last_detected_confidence = confidence
 
             stitched.append(
                 StreamResponse(
@@ -303,7 +313,16 @@ class ClinicalPipeline:
         await self.supabase_service.mark_visit_finalizing(self.visit_id)
         transcript_rows = await self.supabase_service.fetch_full_transcript(self.visit_id)
         if not transcript_rows:
-            raise ValueError("Cannot finalize visit without transcript rows.")
+            logger.warning(
+                "Skipping finalization because transcript rows are unavailable.",
+                extra={"visit_id": self.visit_id},
+            )
+            await self.supabase_service.log_audit_event(
+                action="visit_finalize_skipped",
+                visit_id=self.visit_id,
+                payload={"reason": "missing_transcript_rows"},
+            )
+            return True
         visit_context = await self.supabase_service.fetch_visit_context(self.visit_id)
         try:
             soap_note = await self.groq_service.generate_soap_note(

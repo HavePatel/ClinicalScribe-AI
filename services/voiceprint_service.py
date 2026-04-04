@@ -7,6 +7,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 from huggingface_hub.errors import GatedRepoError
+import numpy as np
 import soundfile as sf
 import torch
 
@@ -25,6 +26,10 @@ class VoiceprintConfigurationError(VoiceprintServiceError):
     """Raised when the voiceprint model is not configured correctly."""
 
 
+class VoiceprintValidationError(VoiceprintServiceError):
+    """Raised when enrollment audio does not meet minimum quality requirements."""
+
+
 class VoiceprintService:
     """Generate doctor voiceprints for enrollment-time identity binding."""
 
@@ -35,6 +40,7 @@ class VoiceprintService:
         self.device_name = os.getenv("PYANNOTE_DEVICE", "cpu")
         self.huggingface_token = os.getenv("HUGGINGFACE_TOKEN", "")
         self.embedding_dimensions = int(os.getenv("VOICEPRINT_DIMENSIONS", "128"))
+        self.minimum_enrollment_seconds = float(os.getenv("MIN_ENROLLMENT_SECONDS", "20"))
         self._inference: Any = None
 
     def _resolve_model_name(self) -> str:
@@ -80,6 +86,11 @@ class VoiceprintService:
         wav_path = ensure_wav_file(audio_bytes, input_format=input_format)
         try:
             waveform, sample_rate = sf.read(str(wav_path))
+            duration_seconds = len(waveform) / float(sample_rate) if sample_rate else 0.0
+            if duration_seconds < self.minimum_enrollment_seconds:
+                raise VoiceprintValidationError(
+                    f"Enrollment audio must be at least {int(self.minimum_enrollment_seconds)} seconds."
+                )
             waveform = torch.tensor(waveform).float()
             if waveform.ndim == 1:
                 waveform = waveform.unsqueeze(0)
@@ -92,13 +103,10 @@ class VoiceprintService:
                 }
             )
             if hasattr(embedding, "tolist"):
-                serialized = [float(value) for value in embedding.tolist()]
-                if len(serialized) >= self.embedding_dimensions:
-                    return serialized[: self.embedding_dimensions]
-                if serialized:
-                    return serialized + ([0.0] * (self.embedding_dimensions - len(serialized)))
-                raise RuntimeError("Pyannote embedding output was empty.")
+                return _serialize_embedding(embedding.tolist(), self.embedding_dimensions)
             raise RuntimeError("Pyannote embedding output is not serializable.")
+        except VoiceprintValidationError:
+            raise
         except VoiceprintServiceError:
             logger.exception("Voice enrollment embedding generation failed.")
             raise
@@ -125,13 +133,32 @@ class VoiceprintService:
                 }
             )
             if hasattr(embedding, "tolist"):
-                serialized = [float(value) for value in embedding.tolist()]
-                if len(serialized) >= self.embedding_dimensions:
-                    return serialized[: self.embedding_dimensions]
-                if serialized:
-                    return serialized + ([0.0] * (self.embedding_dimensions - len(serialized)))
-            raise VoiceprintServiceError("Pyannote embedding output is not serializable.")
+                return _serialize_embedding(embedding.tolist(), self.embedding_dimensions)
+            raise RuntimeError("Pyannote embedding output is not serializable.")
         except VoiceprintServiceError:
             raise
         except Exception as error:
             raise VoiceprintServiceError("Voice verification embedding generation failed.") from error
+
+
+def _serialize_embedding(raw_embedding: Any, embedding_dimensions: int) -> list[float]:
+    embedding_array = np.asarray(raw_embedding, dtype=np.float32).reshape(-1)
+    if embedding_array.size == 0:
+        raise RuntimeError("Pyannote embedding output was empty.")
+
+    if embedding_array.size >= embedding_dimensions:
+        embedding_array = embedding_array[:embedding_dimensions]
+    else:
+        embedding_array = np.pad(
+            embedding_array,
+            (0, embedding_dimensions - embedding_array.size),
+            mode="constant",
+        )
+    return _normalize_embedding(embedding_array).tolist()
+
+
+def _normalize_embedding(embedding: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(embedding))
+    if norm <= 0:
+        raise RuntimeError("Pyannote embedding norm was zero.")
+    return embedding / norm
