@@ -326,6 +326,53 @@ class SupabaseService:
             },
         )
 
+    async def replace_stream_responses(self, visit_id: str, payloads: list[StreamResponse]) -> None:
+        """Replace persisted transcript rows with a final full-session transcription."""
+
+        if self.client is None:
+            return
+        if not _is_uuid_like(visit_id):
+            logger.warning("Skipping transcript replacement for non-UUID visit_id.", extra={"visit_id": visit_id})
+            return
+
+        transcript_payload = [
+            {
+                "visit_id": payload.visit_id,
+                "speaker": payload.speaker,
+                "text": payload.text,
+                "entities": [entity.model_dump() for entity in payload.entities],
+                "confidence": payload.confidence,
+                "is_final": payload.is_final,
+            }
+            for payload in payloads
+        ]
+        rows = [
+            {
+                "visit_id": visit_id,
+                "speaker": payload.speaker,
+                "text": payload.text,
+                "timestamp": payload.timestamp,
+                "entities": [entity.model_dump() for entity in payload.entities],
+                "is_final": payload.is_final,
+            }
+            for payload in payloads
+        ]
+
+        self.client.table("visit_transcripts").delete().eq("visit_id", visit_id).execute()
+        if rows:
+            self.client.table("visit_transcripts").insert(rows).execute()
+        self.client.table("visits").update(
+            {
+                "transcript": transcript_payload,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("id", visit_id).execute()
+        await self.log_audit_event(
+            action="transcript_replaced",
+            visit_id=visit_id,
+            payload={"chunk_count": len(payloads)},
+        )
+
     async def upsert_visit_progress(self, visit_id: str, payload: StreamResponse) -> None:
         """Upsert visit-level progress every time a final segment lands."""
 
