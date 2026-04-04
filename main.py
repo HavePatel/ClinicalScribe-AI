@@ -43,7 +43,12 @@ from pipeline.stitcher import ClinicalPipeline, ProcessingFailure
 from services.groq_service import GroqService
 from services.pdf_service import PDFService
 from services.supabase_client import SupabaseService
-from services.voiceprint_service import VoiceprintConfigurationError, VoiceprintService, VoiceprintServiceError
+from services.voiceprint_service import (
+    VoiceprintConfigurationError,
+    VoiceprintService,
+    VoiceprintServiceError,
+    VoiceprintValidationError,
+)
 from utils.logger import get_logger
 
 logger = get_logger("clinical_scribe.main")
@@ -73,6 +78,8 @@ logger.info("Using Groq LLM for SOAP generation")
 pdf_service = PDFService()
 voiceprint_service = VoiceprintService()
 sessions: dict[str, VisitSession] = {}
+DOCTOR_PROVISION_TTL_SECONDS = int(os.getenv("DOCTOR_PROVISION_TTL_SECONDS", "3600"))
+doctor_provision_cache: dict[str, float] = {}
 
 class CreatePatientRequest(BaseModel):
     """Payload used by the dashboard create-patient flow."""
@@ -90,6 +97,12 @@ class UpdateDoctorProfileRequest(BaseModel):
     hospital_name: str = ""
     medical_specialty: str = ""
     name: str | None = None
+
+
+class UpdateSoapRequest(BaseModel):
+    """Payload used by manual SOAP review/edit workflows."""
+
+    soap_json: dict = Field(default_factory=dict)
 
 
 def age_to_birthdate(age: int | None) -> str | None:
@@ -127,7 +140,7 @@ async def require_doctor(authorization: str | None = Header(default=None)) -> di
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid bearer token.") from error
 
     metadata = doctor.get("user_metadata") or {}
-    await supabase_service.ensure_doctor_record(
+    await ensure_doctor_record_cached(
         doctor_id=doctor["id"],
         email=doctor.get("email"),
         name=metadata.get("full_name") or metadata.get("name"),
@@ -150,12 +163,33 @@ async def require_websocket_doctor(websocket: WebSocket) -> dict | None:
         return None
 
     metadata = doctor.get("user_metadata") or {}
-    await supabase_service.ensure_doctor_record(
+    await ensure_doctor_record_cached(
         doctor_id=doctor["id"],
         email=doctor.get("email"),
         name=metadata.get("full_name") or metadata.get("name"),
     )
     return doctor
+
+
+async def ensure_doctor_record_cached(
+    *,
+    doctor_id: str,
+    email: str | None = None,
+    name: str | None = None,
+) -> None:
+    """Throttle doctor upserts so authenticated traffic does not reprovision every request."""
+
+    now = time.monotonic()
+    last_provisioned_at = doctor_provision_cache.get(doctor_id)
+    if last_provisioned_at is not None and (now - last_provisioned_at) < DOCTOR_PROVISION_TTL_SECONDS:
+        return
+
+    await supabase_service.ensure_doctor_record(
+        doctor_id=doctor_id,
+        email=email,
+        name=name,
+    )
+    doctor_provision_cache[doctor_id] = now
 
 
 async def safe_send_json(websocket: WebSocket, payload: dict) -> bool:
@@ -498,6 +532,13 @@ async def search_patients(
     return await supabase_service.search_patients_for_doctor(doctor["id"], q)
 
 
+@app.get("/queue")
+async def list_active_queue(doctor: dict = Depends(require_doctor)) -> list[dict]:
+    """Return the authenticated doctor's non-completed visit queue with patient details."""
+
+    return await supabase_service.list_active_visits_for_doctor(doctor["id"])
+
+
 @app.post("/patients")
 async def create_patient(payload: CreatePatientRequest, doctor: dict = Depends(require_doctor)) -> dict:
     """Create a patient row owned by the authenticated doctor."""
@@ -528,6 +569,47 @@ async def list_patient_visits(patient_id: str, doctor: dict = Depends(require_do
     """Return one patient's visits for the authenticated doctor."""
 
     return await supabase_service.list_visits_for_patient(patient_id, doctor["id"])
+
+
+@app.get("/patients/{patient_id}/export-ehr")
+async def export_patient_ehr(patient_id: str, doctor: dict = Depends(require_doctor)) -> Response:
+    """Return a downloadable patient summary PDF with demographics and recent visit history."""
+    try:
+        visits = await supabase_service.list_visits_for_patient(patient_id, doctor["id"])
+        patient = await supabase_service.fetch_patient_export_record(patient_id, doctor_id=doctor["id"])
+        if not patient and visits:
+            logger.info(
+                "Scoped patient lookup failed during EHR export; retrying unscoped fetch because visits exist.",
+                extra={"patient_id": patient_id, "doctor_id": doctor["id"], "visit_count": len(visits)},
+            )
+            patient = await supabase_service.fetch_patient_export_record(patient_id)
+        if not patient:
+            raise HTTPException(status_code=404, detail="Patient not found")
+
+        # This report is patient-scoped, so we always aggregate using patient_id, never visit_id.
+        safe_patient = {
+            **patient,
+            "allergies": patient.get("allergies") or ["No known clinical history"],
+            "history": patient.get("history") or "No known clinical history",
+            "immunizations": patient.get("immunizations") or ["Not Documented"],
+        }
+        doctor_profile = await supabase_service.fetch_doctor_profile(doctor["id"])
+        pdf_bytes = pdf_service.render_patient_summary_pdf(
+            patient=safe_patient,
+            visits=(visits or [])[:5],
+            doctor_profile=doctor_profile,
+        )
+        filename = f"patient-{patient_id}-ehr-summary.pdf"
+        headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+        return Response(content=pdf_bytes, media_type="application/pdf", headers=headers)
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception(
+            "EHR export compilation failed",
+            extra={"patient_id": patient_id, "doctor_id": doctor["id"], "error": str(error)},
+        )
+        raise HTTPException(status_code=500, detail="EHR report could not be compiled.") from error
 
 
 @app.get("/visits/ensure/{visit_id}")
@@ -563,6 +645,69 @@ async def get_visit(visit_id: str, doctor: dict = Depends(require_doctor)) -> di
     return visit
 
 
+@app.post("/visits/{visit_id}/complete")
+async def complete_visit(visit_id: str, doctor: dict = Depends(require_doctor)) -> dict:
+    """Mark a visit as completed so it falls out of the active dashboard queue."""
+
+    visit = await supabase_service.fetch_visit_details(visit_id, doctor_id=doctor["id"])
+    if not visit:
+        raise HTTPException(status_code=404, detail="Visit not found")
+
+    completed_visit = await supabase_service.complete_visit(visit_id, doctor["id"])
+    if not completed_visit:
+        raise HTTPException(status_code=403, detail="Visit completion was rejected for this doctor.")
+
+    await supabase_service.log_audit_event(
+        action="visit_completed",
+        visit_id=visit_id,
+        doctor_id=doctor["id"],
+        payload={"patient_id": completed_visit.get("patient_id")},
+    )
+    return completed_visit
+
+
+@app.post("/visits/{visit_id}/update-soap")
+async def update_visit_soap(
+    visit_id: str,
+    payload: UpdateSoapRequest,
+    doctor: dict = Depends(require_doctor),
+) -> dict:
+    """Persist a manually reviewed SOAP note and return the updated visit row."""
+
+    visit = await supabase_service.fetch_visit_details(visit_id, doctor_id=doctor["id"])
+    if not visit:
+        raise HTTPException(status_code=404, detail="Visit not found")
+
+    existing_soap = visit.get("soap_json") or {}
+    merged_soap = {**existing_soap, **payload.soap_json}
+    updated_visit = await supabase_service.update_visit_soap(
+        visit_id=visit_id,
+        doctor_id=doctor["id"],
+        soap_json=merged_soap,
+    )
+    if not updated_visit:
+        raise HTTPException(status_code=403, detail="Visit update was rejected for this doctor.")
+
+    await supabase_service.log_audit_event(
+        action="soap_manually_edited",
+        visit_id=visit_id,
+        doctor_id=doctor["id"],
+        payload={"edited_fields": sorted(payload.soap_json.keys())},
+    )
+    return updated_visit
+
+
+@app.put("/visits/{visit_id}/soap")
+async def update_visit_soap_alias(
+    visit_id: str,
+    payload: UpdateSoapRequest,
+    doctor: dict = Depends(require_doctor),
+) -> dict:
+    """Compatibility alias for existing SOAP edit clients."""
+
+    return await update_visit_soap(visit_id=visit_id, payload=payload, doctor=doctor)
+
+
 @app.get("/visits/{visit_id}/soap.pdf")
 async def get_visit_soap_pdf(visit_id: str, doctor: dict = Depends(require_doctor)) -> Response:
     """Return a downloadable SOAP PDF using current visit and patient metadata."""
@@ -592,6 +737,11 @@ async def enroll_voice(
 
     try:
         embedding = await voiceprint_service.generate_embedding(audio_bytes, input_format=audio_format)
+    except VoiceprintValidationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
     except VoiceprintConfigurationError as error:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

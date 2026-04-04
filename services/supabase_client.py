@@ -20,14 +20,16 @@ from utils.logger import get_logger
 
 
 logger = get_logger("clinical_scribe.supabase")
-DOCTOR_MATCH_THRESHOLD = float(os.getenv("DOCTOR_MATCH_THRESHOLD", "0.72"))
+DOCTOR_MATCH_THRESHOLD = float(os.getenv("DOCTOR_MATCH_THRESHOLD", "0.65"))
 MIN_DOCTOR_SAMPLE_SECONDS = float(os.getenv("MIN_DOCTOR_SAMPLE_SECONDS", "2.5"))
 VISIT_STATUS_ACTIVE = os.getenv("VISIT_STATUS_ACTIVE", "active")
 VISIT_STATUS_AWAITING_REVIEW = os.getenv("VISIT_STATUS_AWAITING_REVIEW", "awaiting_review")
 VISIT_STATUS_APPROVED = os.getenv("VISIT_STATUS_APPROVED", "approved")
+VISIT_STATUS_COMPLETED = os.getenv("VISIT_STATUS_COMPLETED", "completed")
 VISIT_STATUS_ERROR = os.getenv("VISIT_STATUS_ERROR", "error")
+VISIT_TERMINAL_STATUSES = [status for status in [VISIT_STATUS_COMPLETED, VISIT_STATUS_APPROVED] if status]
 PATIENT_SELECT_WITH_OPTIONAL_COLUMNS = (
-    "id,name,date_of_birth,age,gender,blood_type,phone,allergies,history,created_at,primary_doctor_id"
+    "id,name,date_of_birth,age,blood_type,gender,phone,allergies,history,immunizations,created_at,primary_doctor_id"
 )
 PATIENT_SELECT_BASE_COLUMNS = "id,name,date_of_birth,allergies,history,created_at,primary_doctor_id"
 DOCTOR_SELECT_WITH_OPTIONAL_COLUMNS = "id,name,email,hospital_name,medical_specialty,voiceprint,updated_at"
@@ -545,6 +547,20 @@ class SupabaseService:
         rows = response.data or []
         return rows[0] if rows else {}
 
+    async def fetch_patient_export_record(self, patient_id: str, doctor_id: str | None = None) -> dict[str, Any]:
+        """Fetch a schema-safe patient record for PDF export without optional column assumptions."""
+
+        if self.client is None:
+            return {}
+        if not _is_uuid_like(patient_id):
+            logger.warning("Cannot fetch export patient for non-UUID patient_id.", extra={"patient_id": patient_id})
+            return {}
+
+        query = _build_patient_fallback_query(self.client, patient_id=patient_id, doctor_id=doctor_id)
+        response = query.execute()
+        rows = response.data or []
+        return rows[0] if rows else {}
+
     async def list_patients_for_doctor(self, doctor_id: str) -> list[dict[str, Any]]:
         """Return the current doctor's patients ordered by recency."""
 
@@ -632,6 +648,47 @@ class SupabaseService:
         )
         return response.data or []
 
+    async def list_active_visits_for_doctor(self, doctor_id: str) -> list[dict[str, Any]]:
+        """Return non-completed visits enriched with patient details for the dashboard queue."""
+
+        if self.client is None or not _is_uuid_like(doctor_id):
+            return []
+
+        try:
+            response = (
+                self.client.table("visits")
+                .select("id,patient_id,doctor_id,soap_json,billing_codes,status,created_at")
+                .eq("doctor_id", doctor_id)
+                .eq("status", VISIT_STATUS_ACTIVE)
+                .order("created_at", desc=False)
+                .execute()
+            )
+        except Exception:
+            logger.exception("Active queue query failed", extra={"doctor_id": doctor_id})
+            return []
+
+        visits = response.data or []
+        if not visits:
+            return []
+
+        patient_map = {
+            patient.get("id"): patient
+            for patient in await self.list_patients_for_doctor(doctor_id)
+            if patient.get("id")
+        }
+        enriched_visits: list[dict[str, Any]] = []
+        for visit in visits:
+            patient_id = visit.get("patient_id")
+            if not patient_id:
+                continue
+            enriched_visits.append(
+                {
+                    **visit,
+                    "patient": patient_map.get(patient_id) or {},
+                }
+            )
+        return enriched_visits
+
     async def search_patients_for_doctor(self, doctor_id: str, query: str) -> list[dict[str, Any]]:
         """Search the patient's roster by fuzzy name or identifier prefix."""
 
@@ -715,6 +772,80 @@ class SupabaseService:
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
         ).eq("id", visit_id).execute()
+
+    async def update_visit_soap(
+        self,
+        visit_id: str,
+        doctor_id: str,
+        soap_json: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a manual SOAP edit using the service-role client and return the updated row."""
+
+        if self.client is None:
+            return {}
+        if not _is_uuid_like(visit_id) or not _is_uuid_like(doctor_id):
+            logger.warning(
+                "Skipping manual SOAP update for non-UUID identifiers.",
+                extra={"visit_id": visit_id, "doctor_id": doctor_id},
+            )
+            return {}
+
+        response = (
+            self.client.table("visits")
+            .update(
+                {
+                    "soap_json": soap_json,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            .eq("id", visit_id)
+            .eq("doctor_id", doctor_id)
+            .execute()
+        )
+        rows = response.data or []
+        if not rows:
+            return {}
+        return await self.fetch_visit_details(visit_id, doctor_id=doctor_id)
+
+    async def complete_visit(self, visit_id: str, doctor_id: str) -> dict[str, Any]:
+        """Mark a visit as completed for the authenticated doctor and return the updated visit."""
+
+        if self.client is None:
+            return {}
+        if not _is_uuid_like(visit_id) or not _is_uuid_like(doctor_id):
+            logger.warning(
+                "Skipping visit completion for non-UUID identifiers.",
+                extra={"visit_id": visit_id, "doctor_id": doctor_id},
+            )
+            return {}
+
+        last_error: Exception | None = None
+        for terminal_status in _dedupe_statuses(VISIT_TERMINAL_STATUSES):
+            try:
+                response = (
+                    self.client.table("visits")
+                    .update(
+                        {
+                            "status": terminal_status,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                    .eq("id", visit_id)
+                    .eq("doctor_id", doctor_id)
+                    .execute()
+                )
+                rows = response.data or []
+                if not rows:
+                    return {}
+                return await self.fetch_visit_details(visit_id, doctor_id=doctor_id)
+            except Exception as error:
+                last_error = error
+                if not _is_invalid_visit_status_error(error, terminal_status):
+                    raise
+
+        if last_error is not None:
+            raise last_error
+        return {}
 
     async def persist_soap_note(
         self,
@@ -823,12 +954,12 @@ def _parse_voiceprint(raw_voiceprint: Any) -> np.ndarray | None:
     if raw_voiceprint is None:
         return None
     if isinstance(raw_voiceprint, list):
-        return np.asarray(raw_voiceprint, dtype=np.float32)
+        return _normalize_embedding(np.asarray(raw_voiceprint, dtype=np.float32))
     if isinstance(raw_voiceprint, str):
         try:
             import json
 
-            return np.asarray(json.loads(raw_voiceprint), dtype=np.float32)
+            return _normalize_embedding(np.asarray(json.loads(raw_voiceprint), dtype=np.float32))
         except Exception:
             return None
     return None
@@ -864,11 +995,21 @@ def _auth_attr(user: Any, key: str) -> Any:
 def _cosine_similarity(left: np.ndarray, right: np.ndarray) -> float:
     """Compute cosine similarity for speaker embeddings."""
 
+    left = _normalize_embedding(left)
+    right = _normalize_embedding(right)
     left_norm = np.linalg.norm(left)
     right_norm = np.linalg.norm(right)
     if left_norm == 0 or right_norm == 0:
         return -1.0
     return float(np.dot(left, right) / (left_norm * right_norm))
+
+
+def _normalize_embedding(embedding: np.ndarray) -> np.ndarray:
+    flattened = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(flattened))
+    if norm <= 0:
+        raise ValueError("Embedding norm must be greater than zero.")
+    return flattened / norm
 
 
 def _parse_transcript_history(raw_value: Any) -> list[dict[str, Any]]:
@@ -899,6 +1040,27 @@ def _is_missing_column_error(error: Exception, table_name: str) -> bool:
         or "does not exist" in message
         or "pgrst204" in message
     )
+
+
+def _is_invalid_visit_status_error(error: Exception, status_value: str) -> bool:
+    """Detect enum-value errors when the database status type lacks a newly added label."""
+
+    message = str(error).lower()
+    return "invalid input value for enum visit_status" in message and f'"{status_value.lower()}"' in message
+
+
+def _dedupe_statuses(statuses: list[str]) -> list[str]:
+    """Preserve order while dropping duplicate configured statuses."""
+
+    unique_statuses: list[str] = []
+    seen: set[str] = set()
+    for status in statuses:
+        normalized = status.strip()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        unique_statuses.append(normalized)
+    return unique_statuses
 
 
 def _is_uuid_like(value: str) -> bool:
